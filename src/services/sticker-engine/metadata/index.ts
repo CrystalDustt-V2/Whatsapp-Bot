@@ -33,7 +33,7 @@ export class StickerMetadataManager {
       return webp;
     }
 
-    const metadata = await sharp(webp).metadata();
+    const metadata = await sharp(webp, { animated: true }).metadata();
     const exif = this.createExif(packName, author);
     const chunks: Buffer[] = [];
     let offset = 12;
@@ -53,7 +53,7 @@ export class StickerMetadataManager {
 
     const bodyChunks = hasVp8x
       ? chunks.map((chunk) => chunk.toString('ascii', 0, 4) === 'VP8X' ? this.withExifFlag(chunk) : chunk)
-      : [this.createVp8x(metadata.width || 512, metadata.height || 512, Boolean(metadata.hasAlpha)), ...chunks];
+      : [this.createVp8x(metadata.width || 512, metadata.pageHeight || metadata.height || 512, Boolean(metadata.hasAlpha)), ...chunks];
 
     const exifHeader = Buffer.alloc(8);
     exifHeader.write('EXIF', 0, 4, 'ascii');

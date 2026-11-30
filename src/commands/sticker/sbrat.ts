@@ -309,23 +309,31 @@ async function createSbratSticker(text: string, theme: BratTheme): Promise<Buffe
 }
 
 import { formatUsageError, formatFailed } from '../../core/response-formatter';
+import { formatTtsErrorMessage } from '../../services/tts-service';
+import { parseStickerFlags } from './options';
+import { attachAudioAndSendSticker, resolveOptionalSoundSource } from './sound';
 
 export const SbratStickerCommand: Command = {
   name: 'sbrat',
   aliases: ['brat', 'bratsticker'],
   category: CommandCategory.STICKER,
-  description: 'Create an authentic brat album cover text sticker with native emojis and blur',
-  usage: 'sbrat [green|white|black|blue] <text>',
+  description: 'Create an authentic brat album cover text sticker with native emojis, blur, and optional sound',
+  usage: 'sbrat [green|white|black|blue] <text> [--sound] [--tts "text"] [--search "query"]',
   examples: [
     'sbrat 365 party girl 🔥 💅',
     'sbrat white deluxe version ✨',
-    'sbrat black sympathy is a knife',
-    'sbrat blue rewind 🔁',
+    'sbrat black sympathy is a knife --sound',
+    'sbrat blue rewind 🔁 --search "365 charli xcx"',
   ],
   inputs: 'Theme name (optional: green, white, black, blue) and sticker text/emojis',
   limits: 'Max 500 characters',
   async execute(ctx) {
-    const { theme, text } = parseArgs(ctx.rawArgs || ctx.args.join(' '));
+    const raw = (ctx.rawArgs || ctx.args.join(' ')).trim();
+    const hasFlags = /(?:^|\s)--[a-z]/i.test(raw);
+    const parsed = hasFlags ? parseStickerFlags(raw) : parseStickerFlags('');
+    const textInput = hasFlags ? parsed.remainingText : raw;
+
+    const { theme, text } = parseArgs(textInput);
     if (!text) {
       await ctx.reply(
         formatUsageError({
@@ -334,9 +342,9 @@ export const SbratStickerCommand: Command = {
           examples: [
             'sbrat 365 party girl 🔥 💅',
             'sbrat white deluxe edition',
-            'sbrat black club classics',
+            'sbrat black club classics --sound',
           ],
-          hint: 'Themes supported: green (default), white, black, blue.',
+          hint: 'Themes supported: green (default), white, black, blue. Add --sound or --tts to attach audio.',
         })
       );
       return;
@@ -344,11 +352,27 @@ export const SbratStickerCommand: Command = {
 
     try {
       const sticker = await createSbratSticker(text, theme);
+      if (parsed.withSound) {
+        let sound = await resolveOptionalSoundSource(ctx, parsed);
+        if (!sound) {
+          sound = await resolveOptionalSoundSource(ctx, { ...parsed, ttsText: text });
+        }
+        if (sound) {
+          await attachAudioAndSendSticker(ctx, sticker, false, sound, parsed);
+          return;
+        }
+      }
+
       await ctx.socket.sendMessage(ctx.message.key.remoteJid!, {
         sticker,
         mimetype: 'image/webp',
-      });
-    } catch {
+      }, { quoted: ctx.message });
+    } catch (err) {
+      const ttsMsg = formatTtsErrorMessage(err);
+      if (ttsMsg !== 'Failed to generate speech.') {
+        await ctx.reply(ttsMsg);
+        return;
+      }
       await ctx.reply(
         formatFailed({
           title: 'Brat Sticker Generation',

@@ -12,7 +12,8 @@ type SearchResult = {
 const SYNONYMS: Record<string, string[]> = {
   music: ['play', 'song', 'spotify', 'soundcloud', 'youtube-music', 'newgrounds', 'audio', 'stream'],
   song: ['play', 'music', 'spotify', 'soundcloud', 'youtube-music'],
-  audio: ['toaudio', 'tomp3', 'nightcore', 'bassboost', 'reverb', 'echo', 'play', 'spotify', 'music'],
+  audio: ['toaudio', 'tomp3', 'nightcore', 'bassboost', 'reverb', 'echo', 'play', 'spotify', 'music', 'ssticker'],
+  sound: ['ssticker', 'soundsticker', 'stickeraudio', 'stickersound', 'sticker', 'toaudio', 'play'],
   video: ['ytvideo', 'tiktok', 'instagram', 'facebook', 'twitter', 'vimeo', 'snackvideo', 'pinvideo'],
   download: ['ytvideo', 'tiktok', 'instagram', 'facebook', 'twitter', 'play', 'spotify', 'download'],
   downloader: ['ytvideo', 'tiktok', 'instagram', 'facebook', 'twitter', 'play', 'spotify'],
@@ -23,7 +24,7 @@ const SYNONYMS: Record<string, string[]> = {
   delete: ['deleted'],
   deleted: ['deleted'],
   undelete: ['deleted'],
-  sticker: ['sticker', 'sbrat', 'memesticker', 'quotesticker', 'circlesticker', 'roundedsticker', 'bwsticker'],
+  sticker: ['sticker', 'ssticker', 'soundsticker', 'sbrat', 'memesticker', 'quotesticker', 'circlesticker', 'roundedsticker', 'bwsticker'],
   brat: ['sbrat'],
   photo: ['sticker', 'wallpaper', 'pinterest', 'enhance', 'blur', 'sharpen', 'grayscale'],
   image: ['sticker', 'wallpaper', 'pinterest', 'enhance', 'blur', 'sharpen', 'grayscale', 'toimage'],

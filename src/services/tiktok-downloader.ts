@@ -371,6 +371,32 @@ export async function downloadYtDlpAudio(url: string): Promise<Buffer> {
   return (await downloadYtDlpAudioFile(url)).buffer;
 }
 
+export async function searchAndDownloadYtDlpAudio(query: string): Promise<DownloadedAudio & { fromCache?: boolean }> {
+  const clean = query.trim();
+  if (!clean) {
+    throw new Error('Search query cannot be empty');
+  }
+
+  let lastError: unknown;
+  for (const prefix of ['ytsearch3:', 'scsearch3:']) {
+    try {
+      const results = await searchYtDlp(`${prefix}${clean}`, 3);
+      const preferred =
+        results.find((r) => (r.webpageUrl || r.url) && (!r.durationSeconds || r.durationSeconds <= 900)) ||
+        results.find((r) => Boolean(r.webpageUrl || r.url));
+      const targetUrl = preferred?.webpageUrl || preferred?.url;
+      if (targetUrl && /^https?:\/\//i.test(targetUrl)) {
+        return await downloadYtDlpAudioFile(targetUrl);
+      }
+      return await downloadYtDlpAudioFile(`${prefix}${clean}`);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error('No audio results found for that query');
+}
+
 export const downloadTikTokVideo = downloadYtDlpVideo;
 export const downloadTikTokVideoFile = downloadYtDlpVideoFile;
 export const downloadTikTokAudio = downloadYtDlpAudio;

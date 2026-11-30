@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import config from '../config';
 import {
+  readDeletedMessageAudioSidecar,
   readDeletedMessageMedia,
   recordDeletedMessageByKey,
   recordDeletedMessageFromProtocol,
@@ -10,6 +11,7 @@ import {
   recordRecoverableMessage,
   type DeletedMessageRecord,
 } from '../services/deleted-message-recovery';
+import { sendStoredSoundStickerOrFallback } from '../services/sticker-engine/sound-sticker';
 import { getSenderIdentity, recordAiMemoryMessage } from '../services/message-memory';
 import type { BotContext } from '../types';
 import { formatCommandHelp } from './command-help';
@@ -174,9 +176,12 @@ export class MessageHandler {
         });
       } else if (record.media.kind === 'sticker') {
         await this.socket.sendMessage(targetJid, { text: caption.trim() });
-        await this.socket.sendMessage(targetJid, {
-          sticker: buffer,
-          mimetype: record.media.mimetype || 'image/webp',
+        const audioBuffer = record.media.audioSidecar ? await readDeletedMessageAudioSidecar(record) : null;
+        await sendStoredSoundStickerOrFallback(this.socket, targetJid, {
+          webpBuffer: buffer,
+          audioBuffer,
+          audioSeconds: record.media.audioSidecar?.seconds,
+          isAnimated: record.media.isAnimated,
         });
       }
     } catch (err) {

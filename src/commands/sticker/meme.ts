@@ -1,80 +1,18 @@
 import sharp from 'sharp';
+import {
+  buildStickerTextOverlaySvg,
+  escapeXml,
+  wrapOverlayText,
+} from '../../services/sticker-engine/rendering/meme-overlay';
 import { Command, CommandCategory } from '../../types';
 import { downloadMediaFromContext } from '../media/helpers';
+import { buildVisualStickerWebp, parseStickerFlags } from './options';
+import { attachAudioAndSendSticker, executeSoundSticker, resolveOptionalSoundSource } from './sound';
 
-function escapeXml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
-function wrapText(value: string, maxChars: number, maxLines: number): string[] {
-  const words = value.replace(/\s+/g, ' ').trim().slice(0, 180).split(' ');
-  const lines: string[] = [];
-
-  for (const word of words) {
-    if (!lines.length) {
-      lines.push(word);
-      continue;
-    }
-
-    const current = lines[lines.length - 1] || '';
-    const next = current ? `${current} ${word}` : word;
-
-    if (next.length <= maxChars) {
-      lines[lines.length - 1] = next;
-    } else {
-      lines.push(word);
-    }
-  }
-
-  return lines.slice(0, maxLines);
-}
-
-function memeOverlay(top: string, bottom: string): Buffer {
-  const topLines = wrapText(top, 20, 3);
-  const bottomLines = wrapText(bottom, 20, 3);
-  const topText = topLines
-    .map((line, index) => `<tspan x="256" y="${42 + index * 54}">${escapeXml(line.toUpperCase())}</tspan>`)
-    .join('');
-  const bottomStart = 470 - (bottomLines.length - 1) * 54;
-  const bottomText = bottomLines
-    .map((line, index) => `<tspan x="256" y="${bottomStart + index * 54}">${escapeXml(line.toUpperCase())}</tspan>`)
-    .join('');
-
-  return Buffer.from(`
-    <svg width="512" height="512" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
-      <style>
-        text { font-family: Impact, "Arial Black", sans-serif; font-size: 48px; font-weight: 900; fill: white; stroke: black; stroke-width: 8px; paint-order: stroke; text-anchor: middle; dominant-baseline: middle; }
-      </style>
-      <text>${topText}</text>
-      <text>${bottomText}</text>
-    </svg>
-  `);
-}
-
-function stickerTextOverlay(position: 'top' | 'bottom', value: string): Buffer {
-  const lines = wrapText(value, 18, 3);
-  const fontSize = lines.length > 2 ? 38 : lines.length > 1 ? 44 : 52;
-  const startY = position === 'top' ? 52 : 462 - (lines.length - 1) * fontSize * 1.12;
-  const text = lines
-    .map((line, index) => `<tspan x="256" y="${startY + index * fontSize * 1.12}">${escapeXml(line.toUpperCase())}</tspan>`)
-    .join('');
-
-  return Buffer.from(`
-    <svg width="512" height="512" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
-      <style>
-        text { font-family: Impact, "Arial Black", sans-serif; font-size: ${fontSize}px; font-weight: 900; fill: white; stroke: black; stroke-width: 7px; paint-order: stroke; text-anchor: middle; dominant-baseline: middle; }
-      </style>
-      <text>${text}</text>
-    </svg>
-  `);
-}
+const MAX_MEME_MEDIA_BYTES = 15 * 1024 * 1024;
 
 async function makeQuoteSticker(author: string, quote: string): Promise<Buffer> {
-  const quoteLines = wrapText(quote, 26, 7);
+  const quoteLines = wrapOverlayText(quote, 26, 7);
   const fontSize = quoteLines.length > 4 ? 28 : 34;
   const text = quoteLines
     .map((line, index) => `<tspan x="46" dy="${index === 0 ? 0 : fontSize * 1.22}">${escapeXml(line)}</tspan>`)
@@ -99,35 +37,46 @@ export const MemeStickerCommand: Command = {
   name: 'memesticker',
   aliases: ['mstick', 'memestick'],
   category: CommandCategory.STICKER,
-  description: 'Add meme text to an image sticker',
-  usage: 'memesticker <top text>|<bottom text>',
+  description: 'Add meme text to an image, video, or sticker (supports --sound, --tts, --search)',
+  usage: 'memesticker <top text>|<bottom text> [--sound] [--tts "text"] [--search "query"]',
   async execute(ctx) {
-    const text = (ctx.rawArgs || ctx.args.join(' ')).trim();
-    const [top = '', bottom = ''] = text.split('|').map((part) => part.trim());
+    const parsed = parseStickerFlags(ctx.rawArgs || ctx.args.join(' '));
+    const [splitTop = '', splitBottom = ''] = parsed.remainingText.split('|').map((part) => part.trim());
+    const top = parsed.topText || splitTop;
+    const bottom = parsed.bottomText || splitBottom;
 
     if (!top && !bottom) {
-      await ctx.reply('Usage: .memesticker <top text>|<bottom text>');
+      await ctx.reply('Usage: .memesticker <top text>|<bottom text> [--sound] [--tts "..."]');
       return;
     }
 
-    const media = await downloadMediaFromContext(ctx, ['image']);
+    parsed.topText = top;
+    parsed.bottomText = bottom;
+    parsed.remainingText = '';
+
+    if (parsed.withSound) {
+      await executeSoundSticker(ctx, parsed);
+      return;
+    }
+
+    const media = await downloadMediaFromContext(ctx, ['image', 'video', 'sticker'], MAX_MEME_MEDIA_BYTES);
     if (!media) {
-      await ctx.reply('Please send or reply to an image with .memesticker <top>|<bottom>');
+      await ctx.reply('Please send or reply to an image/video/sticker with .memesticker <top>|<bottom>');
       return;
     }
 
     try {
-      const sticker = await sharp(media.buffer)
-        .resize(512, 512, { fit: 'cover' })
-        .composite([{ input: memeOverlay(top, bottom), gravity: 'center' }])
-        .webp({ quality: 90 })
-        .toBuffer();
-
-      await ctx.socket.sendMessage(ctx.message.key.remoteJid!, {
-        sticker,
-        mimetype: 'image/webp',
-      });
-    } catch (err) {
+      const { webpBuffer, isAnimated } = await buildVisualStickerWebp(media, parsed);
+      await ctx.socket.sendMessage(
+        ctx.message.key.remoteJid!,
+        {
+          sticker: webpBuffer,
+          mimetype: 'image/webp',
+          isAnimated,
+        },
+        { quoted: ctx.message }
+      );
+    } catch {
       await ctx.reply('Failed to create meme sticker.');
     }
   },
@@ -147,22 +96,37 @@ export const StickerTextCommand: Command = {
     }
 
     try {
-      const media = await downloadMediaFromContext(ctx, ['sticker']);
+      const media = await downloadMediaFromContext(ctx, ['sticker'], MAX_MEME_MEDIA_BYTES);
       if (!media) {
         await ctx.reply('Please reply to a sticker with .stext top|bottom <text>');
         return;
       }
 
+      const pos = match[1].toLowerCase() as 'top' | 'bottom';
+      const meta = await sharp(media.buffer, { animated: true }).metadata();
+      if ((meta.pages || 1) > 1) {
+        const parsed = parseStickerFlags('');
+        if (pos === 'top') parsed.topText = match[2];
+        else parsed.bottomText = match[2];
+        const { webpBuffer } = await buildVisualStickerWebp(media, parsed);
+        await ctx.socket.sendMessage(
+          ctx.message.key.remoteJid!,
+          { sticker: webpBuffer, mimetype: 'image/webp', isAnimated: true },
+          { quoted: ctx.message }
+        );
+        return;
+      }
+
       const sticker = await sharp(media.buffer, { animated: false })
         .resize(512, 512, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
-        .composite([{ input: stickerTextOverlay(match[1].toLowerCase() as 'top' | 'bottom', match[2]) }])
+        .composite([{ input: buildStickerTextOverlaySvg(pos, match[2]) }])
         .webp({ quality: 90 })
         .toBuffer();
 
       await ctx.socket.sendMessage(ctx.message.key.remoteJid!, {
         sticker,
         mimetype: 'image/webp',
-      });
+      }, { quoted: ctx.message });
     } catch {
       await ctx.reply('Failed to add text to that sticker.');
     }
@@ -173,23 +137,36 @@ export const QuoteStickerCommand: Command = {
   name: 'quotesticker',
   aliases: ['qstick', 'quote2sticker'],
   category: CommandCategory.STICKER,
-  description: 'Create a quote sticker',
-  usage: 'quotesticker [author]|<quote>',
+  description: 'Create a quote sticker (supports optional --sound / --tts / --search)',
+  usage: 'quotesticker [author]|<quote> [--sound] [--tts "text"]',
   async execute(ctx) {
-    const text = (ctx.rawArgs || ctx.args.join(' ')).trim();
-    if (!text) {
+    const raw = (ctx.rawArgs || ctx.args.join(' ')).trim();
+    const hasFlags = /(?:^|\s)--[a-z]/i.test(raw);
+    const parsed = hasFlags ? parseStickerFlags(raw) : parseStickerFlags('');
+    const body = hasFlags ? parsed.remainingText : raw;
+
+    if (!body) {
       await ctx.reply('Usage: .quotesticker [author]|<quote>');
       return;
     }
 
-    const parts = text.split('|').map((part) => part.trim());
+    const parts = body.split('|').map((part) => part.trim());
     const author = parts.length > 1 ? parts[0] || 'Anonymous' : 'Anonymous';
     const quote = parts.length > 1 ? parts.slice(1).join(' | ') : parts[0];
 
     const sticker = await makeQuoteSticker(author, quote);
+    if (parsed.withSound) {
+      const sound = await resolveOptionalSoundSource(ctx, parsed);
+      const finalSound = sound || (await resolveOptionalSoundSource(ctx, { ...parsed, ttsText: quote }));
+      if (finalSound) {
+        await attachAudioAndSendSticker(ctx, sticker, false, finalSound, parsed);
+        return;
+      }
+    }
+
     await ctx.socket.sendMessage(ctx.message.key.remoteJid!, {
       sticker,
       mimetype: 'image/webp',
-    });
+    }, { quoted: ctx.message });
   },
 };

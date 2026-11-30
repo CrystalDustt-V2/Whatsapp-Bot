@@ -1,3 +1,5 @@
+export type StickerAudioEffect = 'bass' | 'nightcore' | 'reverb' | 'echo';
+
 export interface StickerOptions {
   packName?: string;
   author?: string;
@@ -5,6 +7,17 @@ export interface StickerOptions {
   height?: number;
   quality?: number;
   smartCrop?: boolean;
+  topText?: string;
+  bottomText?: string;
+}
+
+export interface AnimatedStickerOptions extends StickerOptions {
+  shape?: 'circle' | 'rounded';
+  effect?: string;
+  startSeconds?: number;
+  durationSeconds?: number;
+  maxSizeBytes?: number;
+  speed?: number;
 }
 
 export interface TextOptions {

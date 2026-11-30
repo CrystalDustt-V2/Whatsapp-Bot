@@ -5,6 +5,7 @@ import config from '../config';
 import logger from '../core/logger';
 import type { SenderIdentity } from '../types';
 import { deleteMegaFile, downloadMegaFile, findMegaFileByNamePattern, uploadMegaFile } from './mega-storage';
+import { extractStickerAndAudio } from './sound-sticker-proto';
 
 type RecoverableMessage = {
   chatJid: string;
@@ -20,6 +21,18 @@ type RecoverableMessage = {
   timestamp: string;
 };
 
+export type RecoverableAudioSidecar = {
+  kind: 'audio';
+  mimetype: string;
+  extension: string;
+  fileName: string;
+  storage?: 'local' | 'mega';
+  path?: string;
+  megaNodeId?: string;
+  size: number;
+  seconds?: number;
+};
+
 type RecoverableMediaRecord = {
   kind: 'audio' | 'video' | 'image' | 'sticker';
   mimetype: string;
@@ -31,6 +44,8 @@ type RecoverableMediaRecord = {
   size: number;
   ptt?: boolean;
   viewOnce?: boolean;
+  isAnimated?: boolean;
+  audioSidecar?: RecoverableAudioSidecar;
 };
 
 export type DeletedMessageRecord = RecoverableMessage & {
@@ -108,9 +123,15 @@ function sameMedia(left: RecoverableMediaRecord, right: RecoverableMediaRecord):
 }
 
 function mediaRecords(state: RecoveryState): RecoverableMediaRecord[] {
-  return [...state.messages, ...state.deleted, ...(state.viewOnce || [])]
-    .map((item) => item.media)
-    .filter((item): item is RecoverableMediaRecord => Boolean(item));
+  const items: RecoverableMediaRecord[] = [];
+  for (const item of [...state.messages, ...state.deleted, ...(state.viewOnce || [])]) {
+    if (!item.media) continue;
+    items.push(item.media);
+    if (item.media.audioSidecar) {
+      items.push(item.media.audioSidecar);
+    }
+  }
+  return items;
 }
 
 function uniqueMediaRecords(state: RecoveryState): RecoverableMediaRecord[] {
@@ -170,7 +191,13 @@ function deleteStoredMediaSoon(media: RecoverableMediaRecord): void {
 
 function removeMediaFromState(state: RecoveryState, media: RecoverableMediaRecord): void {
   for (const item of [...state.messages, ...state.deleted, ...(state.viewOnce || [])]) {
-    if (item.media && sameMedia(item.media, media)) delete item.media;
+    if (!item.media) continue;
+    if (sameMedia(item.media, media)) {
+      if (item.media.audioSidecar) deleteStoredMediaSoon(item.media.audioSidecar);
+      delete item.media;
+    } else if (item.media.audioSidecar && sameMedia(item.media.audioSidecar, media)) {
+      delete item.media.audioSidecar;
+    }
   }
 }
 
@@ -273,7 +300,8 @@ export function unwrapMessageInfo(message: proto.IMessage | null | undefined, de
   const wrappedMessage =
     message.ephemeralMessage?.message ||
     message.documentWithCaptionMessage?.message ||
-    message.editedMessage?.message;
+    message.editedMessage?.message ||
+    (message as { audioStickerMessage?: { message?: proto.IMessage | null } | null }).audioStickerMessage?.message;
   if (wrappedMessage) {
     const inner = unwrapMessageInfo(wrappedMessage, depth + 1);
     return inner;
@@ -444,6 +472,59 @@ export async function triggerMediaRetry(socket: WASocket, message: WAMessage, ti
   }
 }
 
+async function storeSidecarAudio(
+  state: RecoveryState,
+  baseNameWithoutExt: string,
+  audioMedia: proto.Message.IAudioMessage
+): Promise<RecoverableAudioSidecar | undefined> {
+  try {
+    const stream = await downloadContentFromMessage(audioMedia as any, 'audio');
+    const chunks: Buffer[] = [];
+    let size = 0;
+    const maxBytes = maxMediaBytes();
+
+    for await (const chunk of stream) {
+      const chunkBuf = Buffer.from(chunk);
+      size += chunkBuf.length;
+      if (size > maxBytes) return undefined;
+      chunks.push(chunkBuf);
+    }
+
+    const audioBuffer = Buffer.concat(chunks);
+    if (!audioBuffer.length) return undefined;
+
+    const canStore = await pruneMediaForIncoming(state, audioBuffer.length);
+    if (!canStore) return undefined;
+
+    const mimetype = audioMedia.mimetype || 'audio/ogg; codecs=opus';
+    const extension = extensionFromMedia('audio', mimetype);
+    const saved = await storeMediaBuffer(
+      {
+        kind: 'audio',
+        mimetype,
+        extension,
+        fileName: `${baseNameWithoutExt}-audio.${extension}`,
+        size: audioBuffer.length,
+      },
+      audioBuffer
+    );
+
+    return {
+      kind: 'audio',
+      mimetype: saved.mimetype,
+      extension: saved.extension,
+      fileName: saved.fileName,
+      storage: saved.storage,
+      path: saved.path,
+      megaNodeId: saved.megaNodeId,
+      size: saved.size,
+      seconds: Number(audioMedia.seconds) || undefined,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 async function downloadRecoverableMedia(message: WAMessage, state: RecoveryState, socket?: WASocket): Promise<RecoverableMediaRecord | undefined> {
   if (!config.DELETED_MESSAGE_MEDIA_ENABLED && !config.VIEW_ONCE_SAVER_ENABLED) return undefined;
 
@@ -540,7 +621,8 @@ async function downloadRecoverableMedia(message: WAMessage, state: RecoveryState
   const mimetype = found.media.mimetype || '';
   const extension = extensionFromMedia(found.kind, mimetype);
   const suffix = require('crypto').randomBytes(4).toString('hex');
-  const fileName = `${safeFilePart(message.key.remoteJid || 'chat')}-${safeFilePart(message.key.id || Date.now().toString())}-${suffix}.${extension}`;
+  const baseName = `${safeFilePart(message.key.remoteJid || 'chat')}-${safeFilePart(message.key.id || Date.now().toString())}-${suffix}`;
+  const fileName = `${baseName}.${extension}`;
   const canStore = await pruneMediaForIncoming(state, buffer.length);
   if (!canStore) return undefined;
 
@@ -553,6 +635,11 @@ async function downloadRecoverableMedia(message: WAMessage, state: RecoveryState
       ? 'image/webp'
       : 'image/jpeg';
 
+  const soundSticker = found.kind === 'sticker' ? extractStickerAndAudio(message.message) : null;
+  const audioSidecar = soundSticker?.audio
+    ? await storeSidecarAudio(state, baseName, soundSticker.audio)
+    : undefined;
+
   return storeMediaBuffer({
     kind: found.kind,
     mimetype: mimetype || defaultMimetype,
@@ -561,6 +648,10 @@ async function downloadRecoverableMedia(message: WAMessage, state: RecoveryState
     size: buffer.length,
     ptt: found.kind === 'audio' ? Boolean((found.media as proto.Message.IAudioMessage).ptt) : undefined,
     viewOnce: found.viewOnce || undefined,
+    isAnimated: found.kind === 'sticker'
+      ? Boolean(soundSticker?.sticker.isAnimated || (found.media as proto.Message.IStickerMessage).isAnimated) || undefined
+      : undefined,
+    audioSidecar,
   }, buffer);
 }
 
@@ -799,15 +890,11 @@ export function recordDeletedMessageFromUpdate(
   return recordDeletedMessageByKey(update.key, deletedBy, timestampSeconds);
 }
 
-export async function readDeletedMessageMedia(record: {
-  media?: RecoverableMediaRecord;
-  messageId?: string;
-  chatJid?: string;
-}): Promise<Buffer | null> {
-  const media = record.media;
+async function readStoredMediaFile(media?: Pick<RecoverableMediaRecord, 'path' | 'fileName' | 'megaNodeId'> | null): Promise<Buffer | null> {
+  if (!media) return null;
 
   // 1. Check direct local file path first
-  if (media?.path && fs.existsSync(media.path)) {
+  if (media.path && fs.existsSync(media.path)) {
     try {
       return fs.readFileSync(media.path);
     } catch (err) {
@@ -816,7 +903,7 @@ export async function readDeletedMessageMedia(record: {
   }
 
   // 2. Check mediaDir with fileName
-  if (media?.fileName) {
+  if (media.fileName) {
     const directPath = path.join(mediaDir, media.fileName);
     if (fs.existsSync(directPath)) {
       try {
@@ -837,11 +924,10 @@ export async function readDeletedMessageMedia(record: {
   }
 
   // 3. Fallback to MEGA cloud download if file has megaNodeId
-  if (media?.megaNodeId) {
+  if (media.megaNodeId) {
     try {
       const buffer = await downloadMegaFile(media.megaNodeId);
       if (buffer && media.fileName) {
-        // Cache to local deleted-media so future reads are instantaneous
         const directPath = path.join(mediaDir, media.fileName);
         fs.mkdirSync(mediaDir, { recursive: true });
         fs.writeFileSync(directPath, buffer);
@@ -851,6 +937,23 @@ export async function readDeletedMessageMedia(record: {
       logger.warn({ err, megaNodeId: media.megaNodeId }, 'Failed to download media from MEGA');
     }
   }
+
+  return null;
+}
+
+export async function readDeletedMessageAudioSidecar(record: {
+  media?: RecoverableMediaRecord;
+}): Promise<Buffer | null> {
+  return readStoredMediaFile(record.media?.audioSidecar);
+}
+
+export async function readDeletedMessageMedia(record: {
+  media?: RecoverableMediaRecord;
+  messageId?: string;
+  chatJid?: string;
+}): Promise<Buffer | null> {
+  const direct = await readStoredMediaFile(record.media);
+  if (direct) return direct;
 
   // 4. If media buffer is still not resolved, attempt deep search by messageId
   if (record.messageId) {
@@ -879,7 +982,9 @@ export async function readDeletedMessageMedia(record: {
     try {
       if (fs.existsSync(mediaDir)) {
         const files = fs.readdirSync(mediaDir);
-        const match = files.find((f) => f.includes(cleanId) || (baseId && f.includes(baseId)));
+        const match =
+          files.find((f) => (f.includes(cleanId) || (baseId && f.includes(baseId))) && !/-audio\./i.test(f)) ||
+          files.find((f) => f.includes(cleanId) || (baseId && f.includes(baseId)));
         if (match) {
           const directPath = path.join(mediaDir, match);
           const buf = fs.readFileSync(directPath);
@@ -982,7 +1087,8 @@ export function unwrapQuotedMessage(message?: proto.IMessage | null, depth = 0):
   const wrappedMessage =
     message.ephemeralMessage?.message ||
     message.documentWithCaptionMessage?.message ||
-    message.editedMessage?.message;
+    message.editedMessage?.message ||
+    (message as { audioStickerMessage?: { message?: proto.IMessage | null } | null }).audioStickerMessage?.message;
   if (wrappedMessage) {
     const inner = unwrapQuotedMessage(wrappedMessage, depth + 1);
     return inner;
@@ -1138,16 +1244,27 @@ export async function downloadAndCacheQuotedMedia(
   };
 
   const isVo = Boolean(extracted.viewOnce);
+  const quotedId = quotedStanzaId || `vo-${Date.now()}`;
+  const soundSticker = extracted.kind === 'sticker' ? extractStickerAndAudio(quotedMessage) : null;
+  const audioSidecar = soundSticker?.audio
+    ? await storeSidecarAudio(loadState(), `${safeFilePart(currentChatJid)}-${safeFilePart(quotedId)}`, soundSticker.audio)
+    : undefined;
+  const isAnimated =
+    extracted.kind === 'sticker'
+      ? Boolean(soundSticker?.sticker.isAnimated || (extracted.media as proto.Message.IStickerMessage).isAnimated) || undefined
+      : undefined;
+
   const savedRecord = await cacheAndStoreMedia(
     currentChatJid,
-    quotedStanzaId || `vo-${Date.now()}`,
+    quotedId,
     senderIdentity,
     buffer,
     extracted.kind,
     extracted.mimetype,
     extracted.caption || '',
     isVo,
-    extracted.kind === 'audio' ? Boolean((extracted.media as proto.Message.IAudioMessage).ptt) : false
+    extracted.kind === 'audio' ? Boolean((extracted.media as proto.Message.IAudioMessage).ptt) : false,
+    { audioSidecar, isAnimated }
   );
 
   return savedRecord;
@@ -1190,7 +1307,8 @@ export async function cacheAndStoreMedia(
   mimetype: string,
   caption = '',
   viewOnce = true,
-  ptt = false
+  ptt = false,
+  extras?: { audioSidecar?: RecoverableAudioSidecar; isAnimated?: boolean }
 ): Promise<DeletedMessageRecord> {
   const state = loadState();
   const extension = extensionFromMedia(kind, mimetype);
@@ -1204,6 +1322,8 @@ export async function cacheAndStoreMedia(
     size: buffer.length,
     ptt: ptt || undefined,
     viewOnce,
+    isAnimated: extras?.isAnimated,
+    audioSidecar: extras?.audioSidecar,
   }, buffer);
 
   const timestampIsoNow = new Date().toISOString();

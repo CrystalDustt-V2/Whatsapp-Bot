@@ -1,7 +1,8 @@
 import StickerRenderer from './rendering';
+import { renderAnimatedStickerWebp } from './rendering/animated';
 import StickerOptimizer from './optimization';
 import StickerMetadataManager from './metadata';
-import type { StickerOptions } from './types';
+import type { AnimatedStickerOptions, StickerOptions } from './types';
 
 export class StickerEngine {
   private renderer: StickerRenderer;
@@ -29,8 +30,18 @@ export class StickerEngine {
     shape: 'circle' | 'rounded' = 'rounded',
     options: StickerOptions = {}
   ): Promise<Buffer> {
-    let sticker = await this.renderer.applyShape(buffer, shape, 50);
+    let sticker = await this.renderer.applyShape(buffer, shape, shape === 'rounded' ? 74 : 50);
     sticker = await this.optimizer.optimize(sticker, options.quality || 80);
+    sticker = await this.withMetadata(sticker, options);
+    return sticker;
+  }
+
+  async createAnimatedSticker(
+    buffer: Buffer,
+    extension = 'mp4',
+    options: AnimatedStickerOptions = {}
+  ): Promise<Buffer> {
+    let sticker = await renderAnimatedStickerWebp(buffer, extension, options);
     sticker = await this.withMetadata(sticker, options);
     return sticker;
   }

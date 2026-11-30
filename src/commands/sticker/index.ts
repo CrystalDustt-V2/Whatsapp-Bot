@@ -15,3 +15,4 @@ export {
   RoundedStickerCommand as roundedsticker,
 } from './shape';
 export { UrlStickerCommand as urlsticker } from './url';
+export { SoundStickerCommand as ssticker } from './sound';

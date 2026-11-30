@@ -5,11 +5,13 @@ import {
   getAllViewOnceMessages,
   listDeletedChats,
   listViewOnceMessages,
+  readDeletedMessageAudioSidecar,
   readDeletedMessageMedia,
   downloadAndCacheQuotedMedia,
   getQuotedContextInfo,
   type DeletedMessageRecord,
 } from '../../services/deleted-message-recovery';
+import { sendStoredSoundStickerOrFallback } from '../../services/sticker-engine/sound-sticker';
 import { Command, CommandCategory, type BotContext } from '../../types';
 
 const PAGE_SIZE = 30;
@@ -111,7 +113,7 @@ export function formatRecord(record: DeletedMessageRecord, index: number, showCh
   const header = isVo ? `*Saved View-Once message #${index}*` : `*Deleted message #${index}*`;
   const chatLine = showChat ? `Chat: ${formatChatLabel(record.chatJid)} (${record.chatJid})\n` : '';
   const mediaLine = record.media
-    ? `Media: saved ${isVo ? 'view-once ' : ''}${record.media.kind} (${formatBytes(record.media.size)})\n`
+    ? `Media: saved ${isVo ? 'view-once ' : ''}${record.media.kind}${record.media.audioSidecar ? ' + sound' : ''} (${formatBytes(record.media.size + (record.media.audioSidecar?.size || 0))})\n`
     : '';
 
   const actionLine =
@@ -138,7 +140,7 @@ export function formatList(records: DeletedMessageRecord[], title = 'Recovered d
   const lines = records.map((record, index) => {
     const isVo = Boolean(record.viewOnce || record.media?.viewOnce || record.messageType?.startsWith('viewOnce:'));
     const chatPrefix = showChat ? `${formatChatLabel(record.chatJid)} ` : '';
-    const media = record.media ? ` [${isVo ? 'view-once ' : ''}${record.media.kind}]` : (isVo ? ' [view-once]' : '');
+    const media = record.media ? ` [${isVo ? 'view-once ' : ''}${record.media.kind}${record.media.audioSidecar ? '+sound' : ''}]` : (isVo ? ' [view-once]' : '');
     return `${index + 1}. ${chatPrefix}${record.senderName}${media} - ${preview(record.text)} (${formatTime(record.deletedAt)})`;
   });
 
@@ -182,9 +184,12 @@ export async function sendRecoveredMedia(
 
   if (record.media.kind === 'sticker') {
     await ctx.reply(formattedText);
-    await ctx.socket.sendMessage(targetJid, {
-      sticker: buffer,
-      mimetype: record.media.mimetype || 'image/webp',
+    const audioBuffer = record.media.audioSidecar ? await readDeletedMessageAudioSidecar(record) : null;
+    await sendStoredSoundStickerOrFallback(ctx.socket, targetJid, {
+      webpBuffer: buffer,
+      audioBuffer,
+      audioSeconds: record.media.audioSidecar?.seconds,
+      isAnimated: record.media.isAnimated,
     });
     return;
   }

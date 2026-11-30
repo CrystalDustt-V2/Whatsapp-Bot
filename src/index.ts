@@ -32,10 +32,12 @@ import { initApiServer } from './core/api-server';
 import { ConnectionManager } from './core/connection-manager';
 import logger from './core/logger';
 import { MessageHandler } from './core/message-handler';
+import { ensureSoundStickerProtoPatch } from './services/sound-sticker-proto';
 import { syncContacts, triggerFullContactSync } from './services/message-memory';
 import { getReminderService } from './services/reminders';
 
 async function main() {
+  ensureSoundStickerProtoPatch();
   logger.info('Starting WhatsApp Hybrid Bot...');
 
   loadCommands();

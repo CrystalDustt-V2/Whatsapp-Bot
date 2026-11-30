@@ -1,6 +1,7 @@
 import { downloadContentFromMessage, proto } from '@whiskeysockets/baileys';
 import type { MediaType } from '@whiskeysockets/baileys';
 import type { BotContext } from '../../types';
+import { extractStickerAndAudio, unwrapExtendedMessage } from '../../services/sound-sticker-proto';
 
 export type DownloadableMediaKind = 'image' | 'video' | 'audio' | 'document' | 'sticker';
 
@@ -27,17 +28,20 @@ type AnyMediaMessage =
   | proto.Message.IStickerMessage;
 
 function unwrapMessage(message?: proto.IMessage | null): proto.IMessage | undefined {
+  return unwrapExtendedMessage(message);
+}
+
+function getQuotedRawMessage(message?: proto.IMessage | null): proto.IMessage | undefined {
   if (!message) return undefined;
-
-  const wrapped =
-    message.viewOnceMessage?.message ||
-    message.viewOnceMessageV2?.message ||
-    message.viewOnceMessageV2Extension?.message ||
-    message.ephemeralMessage?.message ||
-    message.documentWithCaptionMessage?.message ||
-    message.editedMessage?.message;
-
-  return wrapped ? unwrapMessage(wrapped) : message;
+  return (
+    message.extendedTextMessage?.contextInfo?.quotedMessage ||
+    message.imageMessage?.contextInfo?.quotedMessage ||
+    message.videoMessage?.contextInfo?.quotedMessage ||
+    message.audioMessage?.contextInfo?.quotedMessage ||
+    message.documentMessage?.contextInfo?.quotedMessage ||
+    message.stickerMessage?.contextInfo?.quotedMessage ||
+    undefined
+  );
 }
 
 function getMedia(
@@ -66,6 +70,13 @@ function getMedia(
     return { media: message.stickerMessage, kind: 'sticker' };
   }
 
+  if (allowedKinds.includes('audio')) {
+    const soundSticker = extractStickerAndAudio(message);
+    if (soundSticker?.audio) {
+      return { media: soundSticker.audio, kind: 'audio' };
+    }
+  }
+
   return null;
 }
 
@@ -86,19 +97,14 @@ function extensionFromMedia(media: AnyMediaMessage, kind: DownloadableMediaKind)
   return kind === 'image' ? 'jpg' : kind === 'video' ? 'mp4' : kind === 'audio' ? 'mp3' : kind === 'sticker' ? 'webp' : 'bin';
 }
 
-export async function downloadMediaFromContext(
-  ctx: BotContext,
-  allowedKinds: DownloadableMediaKind[],
+export async function downloadMediaMessageBuffer(
+  media: AnyMediaMessage,
+  kind: DownloadableMediaKind,
   maxBytes = Infinity
-): Promise<DownloadedMedia | null> {
-  const message = unwrapMessage(ctx.message.message);
-  const quotedMessage = unwrapMessage(message?.extendedTextMessage?.contextInfo?.quotedMessage);
-  const found = getMedia(message, allowedKinds) || getMedia(quotedMessage, allowedKinds);
+): Promise<Buffer> {
+  if (Number(media.fileLength) > maxBytes) throw new MediaSizeError(maxBytes);
 
-  if (!found) return null;
-  if (Number(found.media.fileLength) > maxBytes) throw new MediaSizeError(maxBytes);
-
-  const stream = await downloadContentFromMessage(found.media as any, found.kind as MediaType);
+  const stream = await downloadContentFromMessage(media as any, kind as MediaType);
   const chunks: Buffer[] = [];
   let size = 0;
 
@@ -108,11 +114,60 @@ export async function downloadMediaFromContext(
     chunks.push(chunk);
   }
 
+  return Buffer.concat(chunks);
+}
+
+async function downloadFoundMedia(
+  found: { media: AnyMediaMessage; kind: DownloadableMediaKind },
+  maxBytes: number
+): Promise<DownloadedMedia> {
+  const buffer = await downloadMediaMessageBuffer(found.media, found.kind, maxBytes);
+
   return {
-    buffer: Buffer.concat(chunks),
+    buffer,
     kind: found.kind,
     mimetype: found.media.mimetype || '',
     fileName: 'fileName' in found.media ? found.media.fileName || undefined : undefined,
     extension: extensionFromMedia(found.media, found.kind),
   };
+}
+
+export async function downloadOwnMediaFromContext(
+  ctx: BotContext,
+  allowedKinds: DownloadableMediaKind[],
+  maxBytes = Infinity
+): Promise<DownloadedMedia | null> {
+  const message = unwrapMessage(ctx.message.message);
+  const found = getMedia(message, allowedKinds);
+  return found ? downloadFoundMedia(found, maxBytes) : null;
+}
+
+export async function downloadQuotedMediaFromContext(
+  ctx: BotContext,
+  allowedKinds: DownloadableMediaKind[],
+  maxBytes = Infinity
+): Promise<DownloadedMedia | null> {
+  const message = unwrapMessage(ctx.message.message);
+  const quotedMessage = unwrapMessage(getQuotedRawMessage(message));
+  const found = getMedia(quotedMessage, allowedKinds);
+  return found ? downloadFoundMedia(found, maxBytes) : null;
+}
+
+export async function downloadMediaFromContext(
+  ctx: BotContext,
+  allowedKinds: DownloadableMediaKind[],
+  maxBytes = Infinity
+): Promise<DownloadedMedia | null> {
+  const message = unwrapMessage(ctx.message.message);
+  const quotedMessage = unwrapMessage(getQuotedRawMessage(message));
+  const found = getMedia(message, allowedKinds) || getMedia(quotedMessage, allowedKinds);
+
+  return found ? downloadFoundMedia(found, maxBytes) : null;
+}
+
+export function getSoundStickerFromContext(ctx: BotContext) {
+  const rawMessage = ctx.message.message;
+  const unwrapped = unwrapMessage(rawMessage);
+  const rawQuoted = getQuotedRawMessage(unwrapped);
+  return extractStickerAndAudio(rawMessage) || extractStickerAndAudio(rawQuoted);
 }

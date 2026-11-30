@@ -1,10 +1,21 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
+import sharp from 'sharp';
 import config from '../config';
 import { stickerEngine } from '../services/sticker-engine';
+import {
+  NoAudioTrackError,
+  sendStoredSoundStickerOrFallback,
+  transcodeToStickerOpus,
+} from '../services/sticker-engine/sound-sticker';
 import { BotContext, Command, CommandCategory } from '../types';
-import { downloadMediaFromContext } from './media/helpers';
+import {
+  downloadMediaFromContext,
+  downloadMediaMessageBuffer,
+  getSoundStickerFromContext,
+  MediaSizeError,
+} from './media/helpers';
 
 type PackLink = {
   type: 'email' | 'whatsapp';
@@ -18,6 +29,10 @@ type PackSticker = {
   tags: string[];
   fileName: string;
   bytes: number;
+  audioFileName?: string;
+  audioBytes?: number;
+  audioSeconds?: number;
+  isAnimated?: boolean;
   createdAt: string;
 };
 
@@ -47,6 +62,7 @@ const STICKER_WATERMARK = 'Created with CrystalDust V0 Bot';
 const MAX_PACKS_PER_USER = 20;
 const MAX_STICKERS_PER_PACK = 100;
 const MAX_STICKER_BYTES = 2 * 1024 * 1024;
+const MAX_PACK_INPUT_BYTES = 15 * 1024 * 1024;
 
 function command(name: string, aliases: string[], category: CommandCategory, description: string, usage: string, execute: Command['execute']): Command {
   return { name, aliases, category, description, usage, execute };
@@ -104,7 +120,8 @@ function parseNameCategory(raw: string): { name: string; category?: string } {
 }
 
 function formatPack(pack: StickerPack): string {
-  return `${pack.name} (${pack.id})\nCategory: ${pack.category || '-'}\nStickers: ${pack.stickers.length}\nUpdated: ${pack.updatedAt.slice(0, 10)}`;
+  const soundCount = pack.stickers.filter((s) => Boolean(s.audioFileName)).length;
+  return `${pack.name} (${pack.id})\nCategory: ${pack.category || '-'}\nStickers: ${pack.stickers.length} (Sound: ${soundCount})\nUpdated: ${pack.updatedAt.slice(0, 10)}`;
 }
 
 function stickerRef(pack: StickerPack, raw?: string): PackSticker | undefined {
@@ -124,26 +141,85 @@ function removePackFiles(ctx: BotContext, packId: string): void {
   if (resolved.startsWith(root)) fs.rmSync(resolved, { recursive: true, force: true });
 }
 
-async function stickerBufferForAdd(ctx: BotContext, pack: StickerPack): Promise<Buffer | null> {
-  const media = await downloadMediaFromContext(ctx, ['sticker', 'image']);
+interface PreparedPackSticker {
+  webpBuffer: Buffer;
+  audioBuffer?: Buffer;
+  audioSeconds?: number;
+  isAnimated: boolean;
+}
+
+async function preparePackStickerAssets(ctx: BotContext, pack: StickerPack): Promise<PreparedPackSticker | null> {
+  const media = await downloadMediaFromContext(ctx, ['sticker', 'image', 'video'], MAX_PACK_INPUT_BYTES);
   if (!media) return null;
 
-  const sticker = media.kind === 'sticker'
-    ? await stickerEngine.getMetadataManager().addMetadata(media.buffer, pack.name, STICKER_WATERMARK)
-    : await stickerEngine.createSticker(media.buffer, { packName: pack.name, author: STICKER_WATERMARK, smartCrop: true });
+  let webpBuffer: Buffer;
+  let audioBuffer: Buffer | undefined;
+  let audioSeconds: number | undefined;
+  let isAnimated = false;
 
-  return sticker.byteLength <= MAX_STICKER_BYTES ? sticker : null;
+  if (media.kind === 'video' || media.mimetype === 'image/gif' || media.extension === 'gif') {
+    isAnimated = true;
+    webpBuffer = await stickerEngine.createAnimatedSticker(media.buffer, media.extension || 'mp4', {
+      packName: pack.name,
+      author: STICKER_WATERMARK,
+      smartCrop: true,
+    });
+    try {
+      const audio = await transcodeToStickerOpus(media.buffer, media.extension || 'mp4');
+      audioBuffer = audio.oggBuffer;
+      audioSeconds = audio.seconds;
+    } catch (err) {
+      if (!(err instanceof NoAudioTrackError)) throw err;
+    }
+  } else if (media.kind === 'sticker') {
+    const meta = await sharp(media.buffer, { animated: true }).metadata();
+    isAnimated = (meta.pages || 1) > 1;
+    webpBuffer = await stickerEngine.getMetadataManager().addMetadata(media.buffer, pack.name, STICKER_WATERMARK);
+
+    const soundSticker = getSoundStickerFromContext(ctx);
+    if (soundSticker?.audio) {
+      const rawAudio = await downloadMediaMessageBuffer(soundSticker.audio, 'audio', MAX_PACK_INPUT_BYTES);
+      const mime = soundSticker.audio.mimetype || '';
+      if (mime.includes('ogg')) {
+        audioBuffer = rawAudio;
+        audioSeconds = Number(soundSticker.audio.seconds) || undefined;
+      } else {
+        const opus = await transcodeToStickerOpus(rawAudio, 'bin');
+        audioBuffer = opus.oggBuffer;
+        audioSeconds = opus.seconds;
+      }
+    }
+  } else {
+    webpBuffer = await stickerEngine.createSticker(media.buffer, {
+      packName: pack.name,
+      author: STICKER_WATERMARK,
+      smartCrop: true,
+    });
+  }
+
+  if (webpBuffer.byteLength > MAX_STICKER_BYTES) {
+    return null;
+  }
+
+  return { webpBuffer, audioBuffer, audioSeconds, isAnimated };
 }
 
 async function sendPackSticker(ctx: BotContext, pack: StickerPack, sticker: PackSticker): Promise<void> {
-  const file = path.join(packDir(ctx, pack.id), sticker.fileName);
-  await ctx.socket.sendMessage(ctx.message.key.remoteJid!, {
-    sticker: fs.readFileSync(file),
-    mimetype: 'image/webp',
-  }, { quoted: ctx.message });
+  const dir = packDir(ctx, pack.id);
+  const webpBuffer = fs.readFileSync(path.join(dir, sticker.fileName));
+  const audioPath = sticker.audioFileName ? path.join(dir, sticker.audioFileName) : null;
+  const audioBuffer = audioPath && fs.existsSync(audioPath) ? fs.readFileSync(audioPath) : null;
+
+  await sendStoredSoundStickerOrFallback(ctx.socket, ctx.message.key.remoteJid!, {
+    webpBuffer,
+    audioBuffer,
+    audioSeconds: sticker.audioSeconds,
+    isAnimated: Boolean(sticker.isAnimated),
+    quoted: ctx.message,
+  });
 }
 
-export const PackSystemCommand = command('pack', ['stickerpack', 'spack'], CommandCategory.PACK_SYSTEM, 'Manage saved sticker packs', 'pack <create|list|info|rename|delete|link|unlink|website|export> ...', async (ctx) => {
+export const PackSystemCommand = command('pack', ['stickerpack', 'spack'], CommandCategory.PACK_SYSTEM, 'Manage saved sticker & sound sticker packs', 'pack <create|list|info|rename|delete|link|unlink|website|export> ...', async (ctx) => {
   const action = ctx.args[0]?.toLowerCase() || 'list';
   const state = loadState();
   const me = user(state, ctx);
@@ -162,7 +238,7 @@ export const PackSystemCommand = command('pack', ['stickerpack', 'spack'], Comma
     const now = new Date().toISOString();
     me.packs[id] = { id, name, category, createdAt: now, updatedAt: now, stickers: [] };
     saveState(state);
-    await ctx.reply(`Created pack: ${name}\nUse .packuse add ${id} while replying to a sticker/image.`);
+    await ctx.reply(`Created pack: ${name}\nUse .packuse add ${id} while replying to a sticker, sound sticker, image, or video.`);
     return;
   }
 
@@ -251,7 +327,7 @@ export const PackSystemCommand = command('pack', ['stickerpack', 'spack'], Comma
   await ctx.reply('Usage: .pack <create|list|info|rename|delete|link|unlink|website|export> ...');
 });
 
-export const PackUsageCommand = command('packuse', ['usepack', 'pstick', 'packsticker'], CommandCategory.PACK_USAGE, 'Add, send, and search saved pack stickers', 'packuse <add|send|random|remove|search|categories|category> ...', async (ctx) => {
+export const PackUsageCommand = command('packuse', ['usepack', 'pstick', 'packsticker'], CommandCategory.PACK_USAGE, 'Add, send, and search saved stickers and sound stickers', 'packuse <add|send|sendall|random|remove|search|categories|category> ...', async (ctx) => {
   const action = ctx.args[0]?.toLowerCase() || 'random';
   const state = loadState();
   const me = user(state, ctx);
@@ -262,9 +338,21 @@ export const PackUsageCommand = command('packuse', ['usepack', 'pstick', 'packst
       await ctx.reply(pack ? `Sticker limit reached (${MAX_STICKERS_PER_PACK}).` : 'Usage: .packuse add <pack-id> [label | tag1,tag2]');
       return;
     }
-    const sticker = await stickerBufferForAdd(ctx, pack);
-    if (!sticker) {
-      await ctx.reply('Reply to a sticker/image under 2 MB with .packuse add <pack-id> [label | tags].');
+
+    let prepared: PreparedPackSticker | null = null;
+    try {
+      prepared = await preparePackStickerAssets(ctx, pack);
+    } catch (err) {
+      if (err instanceof MediaSizeError) {
+        await ctx.reply('Media exceeds the 15 MB processing limit.');
+        return;
+      }
+      await ctx.reply('Could not convert that media into a pack sticker.');
+      return;
+    }
+
+    if (!prepared) {
+      await ctx.reply('Reply to a sticker, sound sticker, image, or short video (WebP <= 2 MB) with .packuse add <pack-id> [label | tags].');
       return;
     }
 
@@ -272,21 +360,36 @@ export const PackUsageCommand = command('packuse', ['usepack', 'pstick', 'packst
       .replace(/^add\s+\S+\s*/i, '')
       .split('|')
       .map((part) => part.trim());
+    const baseName = `${Date.now()}-${randomUUID().slice(0, 8)}`;
+    const dir = packDir(ctx, pack.id);
+    fs.mkdirSync(dir, { recursive: true });
+
+    const fileName = `${baseName}.webp`;
+    fs.writeFileSync(path.join(dir, fileName), prepared.webpBuffer);
+
+    let audioFileName: string | undefined;
+    if (prepared.audioBuffer) {
+      audioFileName = `${baseName}.ogg`;
+      fs.writeFileSync(path.join(dir, audioFileName), prepared.audioBuffer);
+    }
+
     const item: PackSticker = {
       id: randomUUID().slice(0, 8),
       label: label.slice(0, 48) || undefined,
       tags: tagsText.split(',').map((tag) => tag.trim().toLowerCase()).filter(Boolean).slice(0, 12),
-      fileName: `${Date.now()}-${randomUUID().slice(0, 8)}.webp`,
-      bytes: sticker.byteLength,
+      fileName,
+      bytes: prepared.webpBuffer.byteLength,
+      audioFileName,
+      audioBytes: prepared.audioBuffer?.byteLength,
+      audioSeconds: prepared.audioSeconds,
+      isAnimated: prepared.isAnimated || undefined,
       createdAt: new Date().toISOString(),
     };
 
-    fs.mkdirSync(packDir(ctx, pack.id), { recursive: true });
-    fs.writeFileSync(path.join(packDir(ctx, pack.id), item.fileName), sticker);
     pack.stickers.push(item);
     pack.updatedAt = new Date().toISOString();
     saveState(state);
-    await ctx.reply(`Added sticker #${pack.stickers.length} to ${pack.name}.`);
+    await ctx.reply(`Added ${audioFileName ? 'sound sticker' : 'sticker'} #${pack.stickers.length} to ${pack.name}.`);
     return;
   }
 
@@ -303,6 +406,21 @@ export const PackUsageCommand = command('packuse', ['usepack', 'pstick', 'packst
     return;
   }
 
+  if (action === 'sendall' || action === 'dump') {
+    const pack = findPack(me, ctx.args[1]);
+    if (!pack || !pack.stickers.length) {
+      await ctx.reply('Usage: .packuse sendall <pack-id> [count (max 10)]');
+      return;
+    }
+    const requested = Number.parseInt(ctx.args[2] || '10', 10);
+    const limit = Number.isFinite(requested) ? Math.min(10, Math.max(1, requested)) : 10;
+    const slice = pack.stickers.slice(0, limit);
+    for (const item of slice) {
+      await sendPackSticker(ctx, pack, item);
+    }
+    return;
+  }
+
   if (action === 'remove' || action === 'delete') {
     const pack = findPack(me, ctx.args[1]);
     const sticker = pack ? stickerRef(pack, ctx.args[2]) : undefined;
@@ -310,7 +428,11 @@ export const PackUsageCommand = command('packuse', ['usepack', 'pstick', 'packst
       await ctx.reply('Usage: .packuse remove <pack-id> <number|sticker-id>');
       return;
     }
-    fs.rmSync(path.join(packDir(ctx, pack.id), sticker.fileName), { force: true });
+    const dir = packDir(ctx, pack.id);
+    fs.rmSync(path.join(dir, sticker.fileName), { force: true });
+    if (sticker.audioFileName) {
+      fs.rmSync(path.join(dir, sticker.audioFileName), { force: true });
+    }
     pack.stickers = pack.stickers.filter((item) => item.id !== sticker.id);
     pack.updatedAt = new Date().toISOString();
     saveState(state);
@@ -327,9 +449,18 @@ export const PackUsageCommand = command('packuse', ['usepack', 'pstick', 'packst
     const rows = Object.values(me.packs).flatMap((pack) =>
       pack.stickers
         .map((sticker, index) => ({ pack, sticker, index }))
-        .filter(({ pack, sticker }) => [pack.name, pack.category, sticker.label, ...sticker.tags].filter(Boolean).join(' ').toLowerCase().includes(query))
+        .filter(({ pack, sticker }) => [pack.name, pack.category, sticker.label, ...sticker.tags, sticker.audioFileName ? 'sound audio' : ''].filter(Boolean).join(' ').toLowerCase().includes(query))
     ).slice(0, 15);
-    await ctx.reply(rows.length ? rows.map(({ pack, sticker, index }) => `- ${pack.id} #${index + 1}${sticker.label ? `: ${sticker.label}` : ''}`).join('\n') : 'No pack stickers matched.');
+    await ctx.reply(
+      rows.length
+        ? rows
+            .map(({ pack, sticker, index }) => {
+              const badge = sticker.audioFileName ? ' [sound]' : sticker.isAnimated ? ' [anim]' : '';
+              return `- ${pack.id} #${index + 1}${badge}${sticker.label ? `: ${sticker.label}` : ''}`;
+            })
+            .join('\n')
+        : 'No pack stickers matched.'
+    );
     return;
   }
 
@@ -346,7 +477,7 @@ export const PackUsageCommand = command('packuse', ['usepack', 'pstick', 'packst
     return;
   }
 
-  await ctx.reply('Usage: .packuse <add|send|random|remove|search|categories|category> ...');
+  await ctx.reply('Usage: .packuse <add|send|sendall|random|remove|search|categories|category> ...');
 });
 
 export const PackCommands = [PackSystemCommand, PackUsageCommand];

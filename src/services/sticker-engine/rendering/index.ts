@@ -164,30 +164,21 @@ export class StickerRenderer {
   async applyShape(
     buffer: Buffer,
     type: 'circle' | 'rounded' = 'rounded',
-    radius = 50
+    radius = 74
   ): Promise<Buffer> {
-    if (type === 'circle') {
-      const { width, height } = await sharp(buffer).metadata();
-      const size = Math.min(width || 512, height || 512);
-      const circleSvg = `
-        <svg width="${size}" height="${size}">
-          <circle cx="${size/2}" cy="${size/2}" r="${size/2}"/>
-        </svg>
-      `;
-      return sharp(buffer)
-        .resize(size, size, { fit: 'cover' })
-        .composite([{ input: Buffer.from(circleSvg), blend: 'dest-in' }])
-        .webp({ quality: 100 })
-        .toBuffer();
-    } else {
-      return sharp(buffer)
-        .resize(512, 512, {
-          fit: 'contain',
-          background: { r: 0, g: 0, b: 0, alpha: 0 }
-        })
-        .webp({ quality: 100 })
-        .toBuffer();
-    }
+    const size = 512;
+    const maskMarkup =
+      type === 'circle'
+        ? `<circle cx="256" cy="256" r="254" fill="white"/>`
+        : `<rect width="512" height="512" rx="${radius}" fill="white"/>`;
+    const svg = `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">${maskMarkup}</svg>`;
+    return sharp(buffer)
+      .rotate()
+      .resize(size, size, { fit: 'cover' })
+      .ensureAlpha()
+      .composite([{ input: Buffer.from(svg), blend: 'dest-in' }])
+      .webp({ quality: 100 })
+      .toBuffer();
   }
 
   async applyBlackAndWhite(buffer: Buffer): Promise<Buffer> {

@@ -1,181 +1,183 @@
 import { commandRegistry } from '../core/command-registry';
 import type { Command } from '../types';
-import PingCommand from './ping';
-import HelpCommand from './help';
-import MenuCommand from './menu';
-import CommandSearchCommand from './command-search';
-import AiCommand from './ai';
-import UptimeCommand from './uptime';
 import AboutCommand from './about';
-import StickerCommand from './sticker';
-import Base64Command from './base64';
-import { CoreExtraCommands } from './core-extra';
-import {
-  AdminListCommand,
-  ClearWarningsCommand,
-  DeleteMessageCommand,
-  DemoteCommand,
-  GroupLinkCommand,
-  GroupInfoCommand,
-  GroupModeCommand,
-  GroupStatsCommand,
-  KickCommand,
-  MemberListCommand,
-  PromoteCommand,
-  ResetLinkCommand,
-  SetDescriptionCommand,
-  SetSubjectCommand,
-  TagAllCommand,
-  UnwarnCommand,
-  WarnCommand,
-  WarningsCommand,
-} from './group';
-import { SearchCommands } from './search';
-import { SocialCommands } from './social';
-import { IslamicCommands } from './islamic';
-import { EconomyCommands } from './economy';
-import { MarketplaceCommands } from './marketplace';
+import AiCommand from './ai';
 import { AnonymousCommands } from './anonymous';
-import { PackCommands } from './packs';
-import { TikTokCommand, TikTokAudioCommand } from './tiktok';
+import Base64Command from './base64';
+import CommandSearchCommand from './command-search';
+import { CoreExtraCommands } from './core-extra';
+import { EconomyCommands } from './economy';
 import {
-  PlayCommand,
-  YouTubeCommand,
-  YouTubeVideoCommand,
-  SpotifyCommand,
-  SoundCloudCommand,
-  NewgroundsCommand,
-} from './music';
-import {
-  reverse,
-  fancy,
-  morse,
-  binary,
-  urlencode,
-  urldecode,
-  password,
-  deleted,
-  viewonce,
-  qr,
-  qrread,
-  ocr,
-  stt,
-  upside,
-  nickname,
-  fakeid,
-  color,
-  countdown,
-  remind,
-  unit,
-  calc,
-  dictionary,
-  element,
-  formula,
-  physics,
-  currency,
-  useragent,
-  shorturl,
-  renamefile,
-  download,
-  tts,
-  translate,
-  textcase,
-  wordcount,
-  codesnippet,
-  uuid,
-  hash,
-  json,
-  timestamp,
-  sortlines,
-  dedupe,
-  extracturls,
-  rot13,
-  htmlescape,
-  htmlunescape,
-  lorem,
-  charinfo,
-  iplookup,
-  dns,
-  httpcheck,
-  portcheck,
-  headers,
-  whois,
-} from './utility';
-import {
-  joke,
-  quote,
-  meme,
-  pickupline,
-  fact,
-  truth,
-  dare,
-  wouldyourather,
-  ship,
-  compatibility,
-  roast,
-  spin,
-  coinflip,
-  dice,
-  mathquiz,
-  trivia,
-  guessword,
-  answer,
-  skipquiz,
+    answer,
+    coinflip,
+    compatibility,
+    dare,
+    dice,
+    fact,
+    guessword,
+    joke,
+    mathquiz,
+    meme,
+    pickupline,
+    quote,
+    roast,
+    ship,
+    skipquiz,
+    spin,
+    trivia,
+    truth,
+    wouldyourather,
 } from './fun';
 import {
-  blur,
-  sharpen,
-  grayscale,
-  sepia,
-  metadata,
-  removemeta,
-  resize,
-  rotate,
-  flip,
-  compressimage,
-  brightness,
-  saturation,
-  contrast,
-  pixelate,
-  enhance,
-  denoise,
-  toimage,
-  tojpg,
-  topng,
-  towebp,
-  bassboost,
-  nightcore,
-  reverb,
-  echo,
-  compressaudio,
-  vocalremover,
-  toaudio,
-  tomp3,
-  towav,
-  toogg,
-  trimvideo,
-  videospeed,
-  extractaudio,
-  videogif,
+    AdminListCommand,
+    ClearWarningsCommand,
+    DeleteMessageCommand,
+    DemoteCommand,
+    GroupInfoCommand,
+    GroupLinkCommand,
+    GroupModeCommand,
+    GroupStatsCommand,
+    KickCommand,
+    MemberListCommand,
+    PromoteCommand,
+    ResetLinkCommand,
+    SetDescriptionCommand,
+    SetSubjectCommand,
+    TagAllCommand,
+    UnwarnCommand,
+    WarnCommand,
+    WarningsCommand,
+} from './group';
+import { MultiPollCommand, PollCommand } from './group-polls';
+import HelpCommand from './help';
+import { IslamicCommands } from './islamic';
+import { MarketplaceCommands } from './marketplace';
+import {
+    bassboost,
+    blur,
+    brightness,
+    compressaudio,
+    compressimage,
+    contrast,
+    denoise,
+    echo,
+    enhance,
+    extractaudio,
+    flip,
+    grayscale,
+    metadata,
+    nightcore,
+    pixelate,
+    removemeta,
+    resize,
+    reverb,
+    rotate,
+    saturation,
+    sepia,
+    sharpen,
+    toaudio,
+    toimage,
+    tojpg,
+    tomp3,
+    toogg,
+    topng,
+    towav,
+    towebp,
+    trimvideo,
+    videogif,
+    videospeed,
+    vocalremover,
 } from './media';
+import MenuCommand from './menu';
+import {
+    NewgroundsCommand,
+    PlayCommand,
+    SoundCloudCommand,
+    SpotifyCommand,
+    YouTubeCommand,
+    YouTubeVideoCommand,
+} from './music';
+import { PackCommands } from './packs';
+import PingCommand from './ping';
+import { SearchCommands } from './search';
+import { SocialCommands } from './social';
+import StickerCommand from './sticker';
 import { BlackAndWhiteStickerCommand as bwsticker } from './sticker/bwsticker';
-import { SepiaStickerCommand as sepiasticker } from './sticker/sepiasticker';
-import { VintageStickerCommand as vintagesticker } from './sticker/vintagesticker';
 import { CartoonStickerCommand as cartoonsticker } from './sticker/cartoonsticker';
+import { StickerRevertCommand as srevert } from './sticker/convert';
 import { GlitchStickerCommand as glitchsticker } from './sticker/glitchsticker';
 import {
-  MemeStickerCommand as memesticker,
-  QuoteStickerCommand as quotesticker,
-  StickerTextCommand as stext,
+    MemeStickerCommand as memesticker,
+    QuoteStickerCommand as quotesticker,
+    StickerTextCommand as stext,
 } from './sticker/meme';
-import { StickerRevertCommand as srevert } from './sticker/convert';
+import { SbratStickerCommand as sbrat } from './sticker/sbrat';
+import { SepiaStickerCommand as sepiasticker } from './sticker/sepiasticker';
+import { SoundStickerCommand as ssticker } from './sticker/sound';
 import {
-  BorderStickerCommand as bordersticker,
-  CircleStickerCommand as circlesticker,
-  RoundedStickerCommand as roundedsticker,
+    BorderStickerCommand as bordersticker,
+    CircleStickerCommand as circlesticker,
+    RoundedStickerCommand as roundedsticker,
 } from './sticker/shape';
 import { UrlStickerCommand as urlsticker } from './sticker/url';
-import { SbratStickerCommand as sbrat } from './sticker/sbrat';
+import { VintageStickerCommand as vintagesticker } from './sticker/vintagesticker';
+import { TikTokAudioCommand, TikTokCommand } from './tiktok';
+import UptimeCommand from './uptime';
+import {
+    binary,
+    calc,
+    charinfo,
+    codesnippet,
+    color,
+    countdown,
+    currency,
+    dedupe,
+    deleted,
+    dictionary,
+    dns,
+    download,
+    element,
+    extracturls,
+    fakeid,
+    fancy,
+    formula,
+    hash,
+    headers,
+    htmlescape,
+    htmlunescape,
+    httpcheck,
+    iplookup,
+    json,
+    lorem,
+    morse,
+    nickname,
+    ocr,
+    password,
+    physics,
+    portcheck,
+    qr,
+    qrread,
+    remind,
+    renamefile,
+    reverse,
+    rot13,
+    shorturl,
+    sortlines,
+    stt,
+    textcase,
+    timestamp,
+    translate,
+    tts,
+    unit,
+    upside,
+    urldecode,
+    urlencode,
+    useragent,
+    uuid,
+    viewonce,
+    whois,
+    wordcount,
+} from './utility';
 
 function hidden(command: Command): Command {
   return { ...command, hidden: true };
@@ -193,8 +195,11 @@ export function loadCommands(): void {
     commandRegistry.register(command);
   }
   commandRegistry.register(StickerCommand);
+  commandRegistry.register(ssticker);
   commandRegistry.register(Base64Command);
   commandRegistry.register(GroupInfoCommand);
+  commandRegistry.register(PollCommand);
+  commandRegistry.register(MultiPollCommand);
   commandRegistry.register(AdminListCommand);
   commandRegistry.register(MemberListCommand);
   commandRegistry.register(GroupStatsCommand);
