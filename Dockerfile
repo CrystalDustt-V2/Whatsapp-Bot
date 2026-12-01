@@ -1,4 +1,4 @@
-FROM node:20-alpine AS base
+FROM node:24-alpine AS base
 
 RUN apk add --no-cache \
   ffmpeg \
@@ -21,13 +21,14 @@ FROM base AS production
 ENV NODE_ENV=production
 
 COPY package*.json ./
-RUN npm ci --only=production
+RUN npm ci --omit=dev
 
 COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/public ./public
 COPY --from=builder /app/src/generated ./src/generated
 COPY --from=builder /app/prisma ./prisma
 
-RUN mkdir -p /app/sessions /app/logs /app/temp
+RUN mkdir -p /app/sessions /app/logs /app/temp /app/deleted-media
 
 EXPOSE 3001
 
