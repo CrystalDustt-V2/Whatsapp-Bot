@@ -1279,7 +1279,10 @@
           <div class="card">
             <div class="card-title">
               <span>QR Code Authentication</span>
-              <button class="btn btn-secondary" style="padding:4px 10px;font-size:12px;" onclick="fetchAuth()">Refresh</button>
+              <div style="display:flex;gap:6px;">
+                <button class="btn btn-secondary" id="btn-switch-qr" style="display:none;padding:4px 10px;font-size:12px;" onclick="switchToQRMode()">Use QR</button>
+                <button class="btn btn-secondary" style="padding:4px 10px;font-size:12px;" onclick="fetchAuth(true)">Refresh</button>
+              </div>
             </div>
             <div class="card-subtitle">Scan via WhatsApp Linked Devices</div>
             <div class="qr-frame">
@@ -1302,9 +1305,13 @@
               <span>Pairing Code Option</span>
               <button class="btn btn-secondary" style="padding:4px 10px;font-size:12px;" onclick="copyPairingCode()">Copy Code</button>
             </div>
-            <div class="card-subtitle">Link with phone number directly in WhatsApp</div>
+            <div class="card-subtitle">Link with phone number directly in WhatsApp (country code + digits, e.g. 628123456789)</div>
+            <div style="display:flex;gap:8px;margin-bottom:12px;">
+              <input type="text" id="pairing-phone-input" placeholder="6281xxxxxxxxx (no + or leading 0)" style="padding:8px 12px;font-size:13px;">
+              <button class="btn" id="btn-request-pairing" style="padding:8px 14px;font-size:12.5px;white-space:nowrap;" onclick="requestPairingCode()">Get Code</button>
+            </div>
             <div class="qr-frame">
-              <div id="pairing-loading">No pairing code currently requested</div>
+              <div id="pairing-loading">Enter your WhatsApp number above or set AUTH_PHONE_NUMBER</div>
               <div id="pairing-container" style="display:none;">
                 <div id="pairing-val" class="pairing-box">---- ----</div>
                 <p style="color:var(--text-muted);font-size:13px;margin-top:8px;">
@@ -2219,6 +2226,10 @@
     let currentVaultView = 'vo';
     let vaultCache = { vo: [], deleted: [] };
     let botJid = '';
+    let isDashboardAuthed = false;
+    let hasLoadedConnectedData = false;
+    let statusPollTimer = null;
+    let lastStatusAuthFlags = { hasAuthQR: false, hasPairingCode: false };
 
     // Tab Navigation
     function switchTab(tabId) {
@@ -2285,14 +2296,77 @@
           document.getElementById('sys-pid-val').textContent = data.system.pid;
         }
 
-        // Auth modal display
+        // Auth modal & live UI sync
         if (data.authenticated === false) {
+          isDashboardAuthed = false;
+          hasLoadedConnectedData = false;
           document.getElementById('auth-modal').classList.add('active');
+          return;
+        }
+
+        document.getElementById('auth-modal').classList.remove('active');
+        if (!isDashboardAuthed) {
+          isDashboardAuthed = true;
+          setupWebSocket();
+        }
+
+        lastStatusAuthFlags = {
+          hasAuthQR: Boolean(data.hasAuthQR),
+          hasPairingCode: Boolean(data.hasPairingCode),
+        };
+
+        const switchQrBtn = document.getElementById('btn-switch-qr');
+        if (switchQrBtn) {
+          switchQrBtn.style.display = data.status !== 'connected' && data.authState?.mode === 'pairing' ? 'inline-flex' : 'none';
+        }
+
+        if (data.status === 'connected') {
+          document.getElementById('pairing-container').style.display = 'none';
+          document.getElementById('pairing-loading').style.display = 'block';
+          document.getElementById('pairing-loading').textContent = 'WhatsApp account is linked.';
+          if (!hasLoadedConnectedData) {
+            hasLoadedConnectedData = true;
+            fetchChats();
+            fetchScheduledMessages();
+          }
         } else {
-          document.getElementById('auth-modal').classList.remove('active');
+          hasLoadedConnectedData = false;
+          updateAuthHintText(data.authState);
+          await fetchAuth(false);
         }
       } catch (err) {
         console.warn('Status poll error:', err);
+      }
+    }
+
+    function updateAuthHintText(authState) {
+      const qrLoading = document.getElementById('qr-loading');
+      const pairingLoading = document.getElementById('pairing-loading');
+      if (!authState) return;
+
+      const reason = authState.lastDisconnectReason;
+      const retryNote = reason
+        ? ` (WA closed with reason ${reason}, retry #${authState.retryCount || 0} — keepalive drops on serverless hosts like Vercel)`
+        : '';
+
+      if (authState.mode === 'pairing') {
+        if (document.getElementById('qr-image').style.display === 'none') {
+          qrLoading.textContent = `QR disabled while Pairing Code mode is active (${authState.pairingPhoneMasked || 'phone set'}). Click "Use QR" to switch.`;
+        }
+        if (document.getElementById('pairing-container').style.display === 'none') {
+          pairingLoading.textContent = authState.lastAuthError
+            ? `Pairing error: ${authState.lastAuthError}`
+            : `Waiting for pairing code (${authState.pairingPhoneMasked || 'number set'})${retryNote}...`;
+        }
+      } else {
+        if (document.getElementById('qr-image').style.display === 'none') {
+          qrLoading.textContent = authState.lastAuthError
+            ? `Waiting for QR${retryNote}: ${authState.lastAuthError}`
+            : `Waiting for QR generation${retryNote}...`;
+        }
+        if (document.getElementById('pairing-container').style.display === 'none') {
+          pairingLoading.textContent = 'Enter your WhatsApp number above (e.g. 6281xxxxxxxxx) and click Get Code.';
+        }
       }
     }
 
@@ -2310,6 +2384,11 @@
         const data = await res.json();
         if (data.success) {
           document.getElementById('auth-modal').classList.remove('active');
+          isDashboardAuthed = false;
+          if (socket) {
+            socket.disconnect();
+            socket = null;
+          }
           init();
         } else {
           errBox.textContent = data.error || 'Invalid token.';
@@ -2326,36 +2405,110 @@
       location.reload();
     }
 
-    async function fetchAuth() {
+    function clearAuthDisplays() {
+      document.getElementById('qr-image').style.display = 'none';
+      document.getElementById('qr-image').removeAttribute('src');
+      document.getElementById('qr-loading').style.display = 'block';
+      document.getElementById('pairing-container').style.display = 'none';
+      document.getElementById('pairing-val').textContent = '---- ----';
+      document.getElementById('pairing-loading').style.display = 'block';
+    }
+
+    async function fetchAuth(forceRefresh = false) {
+      if (!isDashboardAuthed) return;
       try {
-        const qrRes = await fetch('/api/auth/qr');
-        if (qrRes.ok) {
-          const qrData = await qrRes.json();
-          if (qrData.qr) {
-            const img = document.getElementById('qr-image');
-            img.src = qrData.qr;
-            img.style.display = 'block';
-            document.getElementById('qr-loading').style.display = 'none';
-            document.getElementById('qr-connected-card').style.display = 'none';
+        if (forceRefresh) {
+          await checkStatus();
+          return;
+        }
+
+        if (lastStatusAuthFlags.hasAuthQR) {
+          const qrRes = await fetch('/api/auth/qr');
+          if (qrRes.ok) {
+            const qrData = await qrRes.json();
+            if (qrData.qr) {
+              const img = document.getElementById('qr-image');
+              img.src = qrData.qr;
+              img.style.display = 'block';
+              document.getElementById('qr-loading').style.display = 'none';
+              document.getElementById('qr-connected-card').style.display = 'none';
+            }
           }
         }
 
-        const pairRes = await fetch('/api/auth/pairing-code');
-        if (pairRes.ok) {
-          const pairData = await pairRes.json();
-          if (pairData.code) {
-            document.getElementById('pairing-val').textContent = pairData.code;
-            document.getElementById('pairing-container').style.display = 'block';
-            document.getElementById('pairing-loading').style.display = 'none';
+        if (lastStatusAuthFlags.hasPairingCode) {
+          const pairRes = await fetch('/api/auth/pairing-code');
+          if (pairRes.ok) {
+            const pairData = await pairRes.json();
+            if (pairData.code) {
+              document.getElementById('pairing-val').textContent = pairData.code;
+              document.getElementById('pairing-container').style.display = 'block';
+              document.getElementById('pairing-loading').style.display = 'none';
+            }
           }
         }
       } catch (err) {}
     }
 
+    async function requestPairingCode() {
+      const input = document.getElementById('pairing-phone-input');
+      const btn = document.getElementById('btn-request-pairing');
+      const phoneNumber = input?.value?.trim() || '';
+      if (!phoneNumber) {
+        showToast('Enter your WhatsApp phone number with country code (e.g. 628123456789).');
+        return;
+      }
+
+      if (btn) btn.disabled = true;
+      clearAuthDisplays();
+      document.getElementById('pairing-loading').textContent = 'Starting pairing session with WhatsApp...';
+      try {
+        const res = await fetch('/api/auth/pairing-code', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ phoneNumber }),
+        });
+        const data = await res.json();
+        if (data.success) {
+          showToast(data.message || 'Pairing code requested...');
+          setTimeout(() => checkStatus(), 1200);
+        } else {
+          document.getElementById('pairing-loading').textContent = data.error || 'Could not request pairing code.';
+          showToast(data.error || 'Could not request pairing code.');
+        }
+      } catch (err) {
+        showToast('Network error while requesting pairing code.');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function switchToQRMode() {
+      clearAuthDisplays();
+      document.getElementById('qr-loading').textContent = 'Switching to QR code mode...';
+      try {
+        const res = await fetch('/api/whatsapp/reset-session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: 'qr' }),
+        });
+        const data = await res.json();
+        if (data.success) {
+          showToast(data.message || 'Switched to QR mode.');
+          setTimeout(() => checkStatus(), 1200);
+        } else {
+          showToast(data.error || 'Failed to switch to QR mode.');
+        }
+      } catch (err) {
+        showToast('Network error while switching to QR mode.');
+      }
+    }
+
     function copyPairingCode() {
       const code = document.getElementById('pairing-val').textContent;
+      if (!code || code === '---- ----') return;
       navigator.clipboard.writeText(code);
-      alert('Pairing code copied to clipboard!');
+      showToast('Pairing code copied to clipboard!');
     }
 
     // -------------------------------------------------------------------------
@@ -2428,12 +2581,13 @@
     async function resetWhatsAppSession() {
       if (!confirm('Are you sure you want to reset the WhatsApp session and generate a new QR code?')) return;
       showToast('Resetting WhatsApp session credentials...');
+      clearAuthDisplays();
       try {
         const res = await fetch('/api/whatsapp/reset-session', { method: 'POST' });
         const data = await res.json();
         if (data.success) {
-          showToast('Session reset. Waiting for new QR code...');
-          fetchAuth();
+          showToast('Session reset. Waiting for new QR / pairing code...');
+          setTimeout(() => fetchAuth(true), 1200);
         } else {
           showToast(data.error || 'Failed to reset session');
         }
@@ -5642,6 +5796,10 @@
     // WEBSOCKET & INITIALIZATION
     // -------------------------------------------------------------------------
     function setupWebSocket() {
+      if (socket) {
+        socket.disconnect();
+        socket = null;
+      }
       socket = io();
 
       socket.on('auth:qr', (data) => {
@@ -5662,7 +5820,15 @@
         }
       });
 
-      socket.on('status', () => checkStatus());
+      socket.on('auth:cleared', () => {
+        clearAuthDisplays();
+      });
+
+      socket.on('status', (statusData) => {
+        if (statusData && statusData.authState) {
+          updateAuthHintText(statusData.authState);
+        }
+      });
       socket.on('bot:connected', () => {
         checkStatus();
         fetchChats();
@@ -5796,15 +5962,13 @@
     }
 
     function init() {
+      if (statusPollTimer) clearInterval(statusPollTimer);
       checkStatus();
-      fetchAuth();
-      setupWebSocket();
-      fetchChats();
-      fetchScheduledMessages();
-      setInterval(checkStatus, 5000);
+      statusPollTimer = setInterval(checkStatus, 5000);
 
       const msgInput = document.getElementById('chat-message-input');
-      if (msgInput) {
+      if (msgInput && !msgInput.dataset.pasteBound) {
+        msgInput.dataset.pasteBound = '1';
         msgInput.addEventListener('paste', (e) => {
           const items = e.clipboardData?.items;
           if (items) {

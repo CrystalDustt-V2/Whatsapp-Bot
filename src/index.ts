@@ -76,6 +76,9 @@ async function main() {
       logger.info(`Link with phone number code: ${code}`);
       apiServer.setPairingCode(code);
     },
+    onAuthCleared() {
+      apiServer.clearAuthChallenges();
+    },
     async onConnected(socket) {
       logger.info('');
       logger.info('╔══════════════════════════════════════════════════════════╗');

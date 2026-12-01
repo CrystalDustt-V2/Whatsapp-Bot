@@ -36,6 +36,7 @@ import { sendRecoveredMedia, formatRecord } from '../commands/utility/deleted';
 import { messageInfo, mergeMessageInfo, receiptInfo, whatsappTimestamp, type DashboardMessageInfo } from '../services/dashboard-message-info';
 import { DashboardState } from '../services/dashboard-state';
 import { OutboundQueue, UnrecoverableError, type OutboundMessage } from './outbound-queue';
+import type { ConnectionManager } from './connection-manager';
 
 interface ApiServerOptions {
   port?: number;
@@ -133,7 +134,7 @@ export class ApiServer {
   // Chat latest activity tracking: chatJid -> { timestamp: string, lastText?: string }
   private chatLastActiveMap = new Map<string, { timestamp: string; lastText?: string }>();
 
-  private connectionManager: any = null;
+  private connectionManager: ConnectionManager | null = null;
 
   constructor(options: ApiServerOptions = {}) {
     this.port = options.port || 3001;
@@ -763,6 +764,9 @@ export class ApiServer {
             pid: process.pid,
           }
         : undefined,
+      hasAuthQR: isAuthed ? Boolean(this.authQR) : undefined,
+      hasPairingCode: isAuthed ? Boolean(this.pairingCode) : undefined,
+      authState: isAuthed ? this.connectionManager?.getAuthDebugState?.() : undefined,
     };
   }
 
@@ -836,18 +840,29 @@ export class ApiServer {
     this.io.emit('status', this.getStatusPayload(false));
   }
 
+  clearAuthChallenges() {
+    this.authQR = null;
+    this.pairingCode = null;
+    this.io.to('auth').emit('auth:cleared');
+    this.io.to('auth').emit('status', this.getStatusPayload(true));
+  }
+
   async setAuthQR(qr: string) {
+    this.pairingCode = null;
     this.authQR = qr;
     const qrDataUrl = await this.getAuthQRDataUrl();
     this.io.to('auth').emit('auth:qr', { qr: qrDataUrl });
+    this.io.to('auth').emit('status', this.getStatusPayload(true));
   }
 
   setPairingCode(code: string) {
+    this.authQR = null;
     this.pairingCode = code;
     this.io.to('auth').emit('auth:pairing-code', { code });
+    this.io.to('auth').emit('status', this.getStatusPayload(true));
   }
 
-  setConnectionManager(cm: any) {
+  setConnectionManager(cm: ConnectionManager) {
     this.connectionManager = cm;
   }
 
@@ -949,11 +964,49 @@ export class ApiServer {
       res.json({ code: this.pairingCode });
     });
 
+    this.app.post('/api/auth/pairing-code', this.requireDashboardAuth.bind(this), async (req, res) => {
+      const rawPhone = typeof req.body?.phoneNumber === 'string' ? req.body.phoneNumber : '';
+      const digits = rawPhone.replace(/\D/g, '');
+      if (!digits) {
+        res.status(400).json({ success: false, error: 'Phone number is required (country code + digits, e.g. 628123456789).' });
+        return;
+      }
+      if (digits.startsWith('0')) {
+        res.status(400).json({ success: false, error: 'Include your country code without "+" or leading "0" (e.g. 628123456789 instead of 0812...).' });
+        return;
+      }
+      if (digits.length < 8 || digits.length > 15) {
+        res.status(400).json({ success: false, error: 'Phone number must be 8 to 15 digits with country code.' });
+        return;
+      }
+      if (!this.connectionManager || typeof this.connectionManager.resetSession !== 'function') {
+        res.status(500).json({ success: false, error: 'ConnectionManager is not available.' });
+        return;
+      }
+
+      try {
+        await this.connectionManager.resetSession({ phoneNumber: digits });
+        res.json({
+          success: true,
+          message: 'Pairing session initiated. Waiting for WhatsApp pairing code...',
+        });
+      } catch (err: any) {
+        res.status(500).json({ success: false, error: err?.message || 'Failed to request pairing code' });
+      }
+    });
+
     this.app.post('/api/whatsapp/reset-session', this.requireDashboardAuth.bind(this), async (req, res) => {
       try {
         if (this.connectionManager && typeof this.connectionManager.resetSession === 'function') {
-          await this.connectionManager.resetSession();
-          res.json({ success: true, message: 'Session credentials purged. Fresh QR / pairing code initiated.' });
+          const mode = req.body?.mode === 'qr' ? 'qr' : undefined;
+          await this.connectionManager.resetSession(mode === 'qr' ? { phoneNumber: null } : undefined);
+          res.json({
+            success: true,
+            message:
+              mode === 'qr'
+                ? 'Session credentials purged. Switched to QR code mode.'
+                : 'Session credentials purged. Fresh QR / pairing code initiated.',
+          });
         } else {
           res.status(500).json({ success: false, error: 'ConnectionManager is not available.' });
         }
@@ -1398,6 +1451,56 @@ export class ApiServer {
         messages: sorted,
         count: sorted.length,
       });
+    });
+
+    // -------------------------------------------------------------------------
+    // SCHEDULED MESSAGES (SCHEDULE, LIST, CANCEL)
+    // Registered before `/api/chats/:jid` so `/api/chats/scheduled` is not shadowed.
+    // -------------------------------------------------------------------------
+    this.app.post('/api/chats/schedule', this.requireDashboardAuth.bind(this), (req, res) => {
+      const { jid, text, sendAt, mentionAll, quotedMessageId } = req.body || {};
+      if (!jid || !text || !sendAt) {
+        res.status(400).json({ success: false, error: 'jid, text, and sendAt timestamp are required.' });
+        return;
+      }
+
+      const targetTime = new Date(sendAt).getTime();
+      if (isNaN(targetTime) || targetTime <= Date.now()) {
+        res.status(400).json({ success: false, error: 'sendAt must be a valid future ISO date/time.' });
+        return;
+      }
+
+      const newItem: ScheduledMessage = {
+        id: `sched-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+        chatJid: jid,
+        text: String(text).trim(),
+        sendAt: new Date(targetTime).toISOString(),
+        mentionAll: Boolean(mentionAll),
+        quotedMessageId: quotedMessageId || undefined,
+        createdAt: new Date().toISOString(),
+      };
+
+      this.scheduledMessages.push(newItem);
+      this.io.to('auth').emit('chat:scheduled-update', this.scheduledMessages);
+
+      res.json({ success: true, item: newItem });
+    });
+
+    this.app.get('/api/chats/scheduled', this.requireDashboardAuth.bind(this), (req, res) => {
+      const jid = req.query.jid ? String(req.query.jid) : null;
+      const list = jid ? this.scheduledMessages.filter((m) => m.chatJid === jid) : this.scheduledMessages;
+      res.json({ success: true, scheduled: list });
+    });
+
+    this.app.delete('/api/chats/scheduled/:id', this.requireDashboardAuth.bind(this), (req, res) => {
+      const id = String(req.params.id);
+      const prevLen = this.scheduledMessages.length;
+      this.scheduledMessages = this.scheduledMessages.filter((m) => m.id !== id);
+      const removed = this.scheduledMessages.length < prevLen;
+      if (removed) {
+        this.io.to('auth').emit('chat:scheduled-update', this.scheduledMessages);
+      }
+      res.json({ success: true, removed });
     });
 
     this.app.get('/api/chats/:jid', this.requireDashboardAuth.bind(this), async (req, res) => {
@@ -2431,55 +2534,6 @@ export class ApiServer {
       } catch (err: any) {
         res.status(500).json({ success: false, error: err?.message || 'Failed to compute chat analytics.' });
       }
-    });
-
-    // -------------------------------------------------------------------------
-    // SCHEDULED MESSAGES (SCHEDULE, LIST, CANCEL)
-    // -------------------------------------------------------------------------
-    this.app.post('/api/chats/schedule', this.requireDashboardAuth.bind(this), (req, res) => {
-      const { jid, text, sendAt, mentionAll, quotedMessageId } = req.body || {};
-      if (!jid || !text || !sendAt) {
-        res.status(400).json({ success: false, error: 'jid, text, and sendAt timestamp are required.' });
-        return;
-      }
-
-      const targetTime = new Date(sendAt).getTime();
-      if (isNaN(targetTime) || targetTime <= Date.now()) {
-        res.status(400).json({ success: false, error: 'sendAt must be a valid future ISO date/time.' });
-        return;
-      }
-
-      const newItem: ScheduledMessage = {
-        id: `sched-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-        chatJid: jid,
-        text: String(text).trim(),
-        sendAt: new Date(targetTime).toISOString(),
-        mentionAll: Boolean(mentionAll),
-        quotedMessageId: quotedMessageId || undefined,
-        createdAt: new Date().toISOString(),
-      };
-
-      this.scheduledMessages.push(newItem);
-      this.io.to('auth').emit('chat:scheduled-update', this.scheduledMessages);
-
-      res.json({ success: true, item: newItem });
-    });
-
-    this.app.get('/api/chats/scheduled', this.requireDashboardAuth.bind(this), (req, res) => {
-      const jid = req.query.jid ? String(req.query.jid) : null;
-      const list = jid ? this.scheduledMessages.filter((m) => m.chatJid === jid) : this.scheduledMessages;
-      res.json({ success: true, scheduled: list });
-    });
-
-    this.app.delete('/api/chats/scheduled/:id', this.requireDashboardAuth.bind(this), (req, res) => {
-      const id = String(req.params.id);
-      const prevLen = this.scheduledMessages.length;
-      this.scheduledMessages = this.scheduledMessages.filter((m) => m.id !== id);
-      const removed = this.scheduledMessages.length < prevLen;
-      if (removed) {
-        this.io.to('auth').emit('chat:scheduled-update', this.scheduledMessages);
-      }
-      res.json({ success: true, removed });
     });
 
     // -------------------------------------------------------------------------
