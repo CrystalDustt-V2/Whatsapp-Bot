@@ -92,8 +92,30 @@ async function readDownloadedFile(dir: string, prefix: string, maxBytes: number,
 import mediaCache from './media-cache';
 import { downloadCobaltVideo, downloadCobaltAudio, isCobaltFallbackEnabled } from './cobalt-service';
 
+let missingCookiesWarnedFor: string | null = null;
+
+async function resolveActiveCookiesPath(useCookies = true): Promise<string | undefined> {
+  if (!useCookies) return undefined;
+  const configured = process.env.YT_DLP_COOKIES_PATH?.trim();
+  if (!configured) return undefined;
+
+  if (await fileExists(configured)) {
+    missingCookiesWarnedFor = null;
+    return configured;
+  }
+
+  if (missingCookiesWarnedFor !== configured) {
+    missingCookiesWarnedFor = configured;
+    logger.warn(
+      { cookiesPath: configured },
+      'Configured YT_DLP_COOKIES_PATH file was not found; running yt-dlp without cookies',
+    );
+  }
+  return undefined;
+}
+
 async function executeYtDlpOnce(args: string[], options: { useCookies?: boolean; playerClient?: string } = {}): Promise<string> {
-  const cookiesPath = options.useCookies !== false ? process.env.YT_DLP_COOKIES_PATH?.trim() : undefined;
+  const cookiesPath = await resolveActiveCookiesPath(options.useCookies !== false);
   const jsRuntime = process.env.YT_DLP_JS_RUNTIME?.trim();
   const remoteComponents = process.env.YT_DLP_REMOTE_COMPONENTS?.trim();
   const customExtractorArgs = process.env.YT_DLP_EXTRACTOR_ARGS?.trim();
@@ -108,18 +130,16 @@ async function executeYtDlpOnce(args: string[], options: { useCookies?: boolean;
     ...args,
   ];
 
-  if (cookiesPath && !(await fileExists(cookiesPath))) {
-    throw new Error('yt-dlp cookies file was not found on this server');
-  }
-
   const { stdout } = await execFileAsync(await ytDlpBinary(), finalArgs, { maxBuffer: YTDLP_MAX_BUFFER });
   return stdout;
 }
 
 async function runYtDlp(args: string[]): Promise<string> {
-  // Strategy 1: Default execution with configured cookies and mobile/web player client emulation
+  const cookiesAvailable = Boolean(await resolveActiveCookiesPath(true));
+
+  // Strategy 1: Default execution with available cookies and mobile/web player client emulation
   try {
-    return await executeYtDlpOnce(args);
+    return await executeYtDlpOnce(args, { useCookies: cookiesAvailable });
   } catch (err: any) {
     const stderr = tail(err?.stderr || '');
     const stdout = tail(err?.stdout || '');
@@ -129,17 +149,22 @@ async function runYtDlp(args: string[]): Promise<string> {
     if (/The page needs to be reloaded|signature solving failed|challenge solving failed/i.test(fullErr)) {
       logger.info('yt-dlp encountered YouTube player reload challenge, retrying with alternative player clients...');
       try {
-        return await executeYtDlpOnce(args, { playerClient: 'web_embedded,web_safari,mweb' });
+        return await executeYtDlpOnce(args, { useCookies: cookiesAvailable, playerClient: 'web_embedded,web_safari,mweb' });
       } catch {
-        // Strategy 3: Try without cookies in case authenticated session was flagged
-        if (process.env.YT_DLP_COOKIES_PATH?.trim()) {
-          logger.info('Retrying yt-dlp without cookies...');
-          try {
-            return await executeYtDlpOnce(args, { useCookies: false, playerClient: 'android,web,mweb' });
-          } catch {
-            // fall through to error classification
-          }
-        }
+        // Fall through to cookieless fallback or error classification
+      }
+    }
+
+    // Strategy 3: Retry without cookies if an expired, blocked, or invalid cookies.txt caused the failure
+    if (
+      cookiesAvailable &&
+      /The page needs to be reloaded|signature solving failed|challenge solving failed|does not look like a netscape|cookies file|sign in to confirm/i.test(fullErr)
+    ) {
+      logger.info('Retrying yt-dlp without cookies...');
+      try {
+        return await executeYtDlpOnce(args, { useCookies: false, playerClient: 'android,web,mweb' });
+      } catch {
+        // fall through to error classification
       }
     }
 

@@ -168,7 +168,7 @@ function checkMediaBinaries(root) {
   } else {
     const cookiesAbs = resolveConfiguredPath(root, cookiesEnv);
     if (!cookiesAbs || !existsSync(cookiesAbs)) {
-      results.push({ category: 'Dependencies', name: 'yt-dlp cookies', status: 'warn', detail: `Configured file missing: ${cookiesEnv}` });
+      results.push({ category: 'Dependencies', name: 'yt-dlp cookies', status: 'warn', detail: `Configured file missing: ${cookiesEnv} (falling back to cookieless mode)` });
     } else {
       const content = readFileSync(cookiesAbs, 'utf8');
       const cookieLines = content
