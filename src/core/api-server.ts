@@ -135,6 +135,8 @@ export class ApiServer {
   private chatLastActiveMap = new Map<string, { timestamp: string; lastText?: string }>();
 
   private connectionManager: ConnectionManager | null = null;
+  private contactsSyncTimer: NodeJS.Timeout | null = null;
+  private pendingContactsSyncCount = 0;
 
   constructor(options: ApiServerOptions = {}) {
     this.port = options.port || 3001;
@@ -226,7 +228,14 @@ export class ApiServer {
   }
 
   handleContactsSync(contacts: any[]): void {
-    this.io.to('auth').emit('contacts:updated', { count: Array.isArray(contacts) ? contacts.length : 0 });
+    this.pendingContactsSyncCount += Array.isArray(contacts) ? contacts.length : 0;
+    if (this.contactsSyncTimer) return;
+    this.contactsSyncTimer = setTimeout(() => {
+      const count = this.pendingContactsSyncCount;
+      this.pendingContactsSyncCount = 0;
+      this.contactsSyncTimer = null;
+      this.io.to('auth').emit('contacts:updated', { count });
+    }, 1500);
   }
 
   private messageInfoKeys(chatJid: string, id: string): string[] {
@@ -263,7 +272,7 @@ export class ApiServer {
     }
   }
 
-  private updateMessageInfo(key: WAMessageUpdate['key'], incoming: DashboardMessageInfo): void {
+  private updateMessageInfo(key: WAMessageUpdate['key'], incoming: DashboardMessageInfo, emitSocket: boolean = true): void {
     if (!key.remoteJid || !key.id || !Object.keys(incoming).length) return;
     const info = mergeMessageInfo(this.getMessageInfo(key.remoteJid, key.id), this.normalizeReceiptJids(incoming),
       Boolean(key.fromMe && /@(s\.whatsapp\.net|lid)$/.test(key.remoteJid)));
@@ -272,23 +281,30 @@ export class ApiServer {
     for (const chatJid of chatJids) {
       const target = this.liveMessageStore.get(chatJid)?.find((m) => m.id === key.id);
       if (target) Object.assign(target, info);
-      this.io.to('auth').emit('chat:message-info', { chatJid, messageId: key.id, ...info });
-    }
-  }
-
-  handleMessageUpdates(updates: WAMessageUpdate[]): void {
-    for (const { key, update } of updates) {
-      const edited = update.message?.editedMessage?.message;
-      if (edited) this.applyMessageEdit(key, edited, whatsappTimestamp(update.messageTimestamp) || new Date().toISOString());
-      this.updateMessageInfo(key, messageInfo(edited ? { ...update, messageTimestamp: undefined } : update));
-      if (typeof update.starred === 'boolean') {
-        const snapshot = update.starred && update.message && botSocket ? this.parseWAMessage({ ...update, key }, botSocket) || undefined : undefined;
-        this.applyStar(key, update.starred, snapshot);
+      if (emitSocket) {
+        this.io.to('auth').emit('chat:message-info', { chatJid, messageId: key.id, ...info });
       }
     }
   }
 
-  private applyMessageEdit(key: WAMessageUpdate['key'], message: NonNullable<WAMessage['message']>, editedAt: string): void {
+  handleMessageUpdates(updates: WAMessageUpdate[], emitSocket: boolean = true): void {
+    for (const { key, update } of updates) {
+      const edited = update.message?.editedMessage?.message;
+      if (edited) this.applyMessageEdit(key, edited, whatsappTimestamp(update.messageTimestamp) || new Date().toISOString(), emitSocket);
+      this.updateMessageInfo(key, messageInfo(edited ? { ...update, messageTimestamp: undefined } : update), emitSocket);
+      if (typeof update.starred === 'boolean') {
+        const snapshot = update.starred && update.message && botSocket ? this.parseWAMessage({ ...update, key }, botSocket) || undefined : undefined;
+        this.applyStar(key, update.starred, snapshot, emitSocket);
+      }
+    }
+  }
+
+  private applyMessageEdit(
+    key: WAMessageUpdate['key'],
+    message: NonNullable<WAMessage['message']>,
+    editedAt: string,
+    emitSocket: boolean = true
+  ): void {
     if (!key.remoteJid || !key.id) return;
     const inner = unwrapMessageInfo(message).message;
     if (!inner) return;
@@ -307,11 +323,18 @@ export class ApiServer {
       if (raw && jids.includes(raw.key.remoteJid || '')) raw.message = message;
       const latest = this.chatLastActiveMap.get(chatJid);
       if (target && latest?.timestamp === target.timestamp) latest.lastText = text;
-      this.io.to('auth').emit('chat:message-edited', { chatJid, messageId: key.id, text, type, isEdited: true, editedAt });
+      if (emitSocket) {
+        this.io.to('auth').emit('chat:message-edited', { chatJid, messageId: key.id, text, type, isEdited: true, editedAt });
+      }
     }
   }
 
-  private applyStar(key: WAMessageUpdate['key'], starred: boolean, snapshot?: DashboardChatMessage): void {
+  private applyStar(
+    key: WAMessageUpdate['key'],
+    starred: boolean,
+    snapshot?: DashboardChatMessage,
+    emitSocket: boolean = true
+  ): void {
     if (!key.remoteJid || !key.id) return;
     const jids = this.messageInfoKeys(key.remoteJid, key.id).map((value) => value.split('\0')[0]);
     const chatJid = jids.find((jid) => jid.endsWith('@s.whatsapp.net')) || key.remoteJid;
@@ -321,16 +344,20 @@ export class ApiServer {
     for (const chatJid of jids) {
       const target = this.liveMessageStore.get(chatJid)?.find((message) => message.id === key.id);
       if (target) target.starred = starred;
-      this.io.to('auth').emit('chat:message-starred', { chatJid, messageId: key.id, starred });
+      if (emitSocket) {
+        this.io.to('auth').emit('chat:message-starred', { chatJid, messageId: key.id, starred });
+      }
     }
   }
 
-  handleChatsUpdate(updates: Array<{ id?: string | null; ephemeralExpiration?: number | null }>): void {
+  handleChatsUpdate(updates: Array<{ id?: string | null; ephemeralExpiration?: number | null }>, emitSocket: boolean = true): void {
     for (const update of updates) {
       if (!update.id || update.ephemeralExpiration === undefined) continue;
       const duration = update.ephemeralExpiration || 0;
       this.dashboardState.setTimer(update.id, duration);
-      this.io.to('auth').emit('chat:ephemeral', { chatJid: update.id, duration });
+      if (emitSocket) {
+        this.io.to('auth').emit('chat:ephemeral', { chatJid: update.id, duration });
+      }
     }
   }
 
@@ -3057,6 +3084,10 @@ export class ApiServer {
     if (this.scheduledTimer) {
       clearInterval(this.scheduledTimer);
       this.scheduledTimer = null;
+    }
+    if (this.contactsSyncTimer) {
+      clearTimeout(this.contactsSyncTimer);
+      this.contactsSyncTimer = null;
     }
     this.server.close();
     this.io.close();

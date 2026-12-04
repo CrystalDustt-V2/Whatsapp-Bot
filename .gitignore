@@ -1,6 +1,7 @@
 node_modules/
 dist/
 sessions/
+deleted-media/
 logs/
 temp/
 storage/
@@ -23,7 +24,4 @@ openai keys.txt
 features list.txt
 user-specific-files/
 dashboard/
-
 /src/generated/prisma
-
-# Optional dashboard/site workspace lives in its own repo.

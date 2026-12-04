@@ -176,8 +176,8 @@ async function main() {
 
       socket.ev.on('messaging-history.set', ({ contacts, chats, messages }) => {
         try {
-          apiServer.handleChatsUpdate(chats || []);
-          apiServer.handleMessageUpdates((messages || []).map((message) => ({ key: message.key, update: message })));
+          apiServer.handleChatsUpdate(chats || [], false);
+          apiServer.handleMessageUpdates((messages || []).map((message) => ({ key: message.key, update: message })), false);
           if (contacts && contacts.length) {
             syncContacts(contacts);
           }

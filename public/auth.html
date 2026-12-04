@@ -1338,7 +1338,7 @@
                   <button class="btn btn-secondary" style="padding:4px 8px;font-size:11.5px;" onclick="openNewChatModal()">+ Direct JID</button>
                 </div>
               </div>
-              <input type="text" id="chat-search-input" placeholder="Search chats, groups, channels, contacts..." oninput="renderChatList()">
+              <input type="text" id="chat-search-input" placeholder="Search chats, groups, channels, contacts..." oninput="scheduleRenderChatList(120)">
               <div class="filter-chips">
                 <span class="chip active" onclick="setChatFilter('all', this)">All <span id="chip-count-all" class="chip-count"></span></span>
                 <span class="chip" onclick="setChatFilter('dms', this)">💬 DMs <span id="chip-count-dms" class="chip-count"></span></span>
@@ -2230,6 +2230,13 @@
     let hasLoadedConnectedData = false;
     let statusPollTimer = null;
     let lastStatusAuthFlags = { hasAuthQR: false, hasPairingCode: false };
+    let fetchChatsInFlight = false;
+    let fetchChatsPending = false;
+    let fetchChatsTimer = null;
+    let renderChatListTimer = null;
+    let renderMessagesTimer = null;
+    let pendingMessagesScroll = false;
+    let chatRenderLimits = { dms: 80, groups: 100, broadcasts: 50 };
 
     // Tab Navigation
     function switchTab(tabId) {
@@ -2241,7 +2248,7 @@
       if (activeBtn) activeBtn.classList.add('active');
       if (activeTab) activeTab.classList.add('active');
 
-      if (tabId === 'chats' && !chatsCache.groups.length) fetchChats();
+      if (tabId === 'chats' && !chatsCache.groups.length && !chatsCache.directChats.length) scheduleFetchChats(0);
       if (tabId === 'vault') fetchVaultData();
       if (tabId === 'starred') fetchStarredMessages();
       if (tabId === 'outbound') fetchOutboundMessages();
@@ -2326,7 +2333,7 @@
           document.getElementById('pairing-loading').textContent = 'WhatsApp account is linked.';
           if (!hasLoadedConnectedData) {
             hasLoadedConnectedData = true;
-            fetchChats();
+            scheduleFetchChats(0);
             fetchScheduledMessages();
           }
         } else {
@@ -2514,7 +2521,21 @@
     // -------------------------------------------------------------------------
     // CHATS & GROUPS HUB
     // -------------------------------------------------------------------------
+    function scheduleFetchChats(delayMs = 500) {
+      if (!isDashboardAuthed) return;
+      if (fetchChatsTimer) return;
+      fetchChatsTimer = setTimeout(() => {
+        fetchChatsTimer = null;
+        void fetchChats();
+      }, delayMs);
+    }
+
     async function fetchChats() {
+      if (fetchChatsInFlight) {
+        fetchChatsPending = true;
+        return;
+      }
+      fetchChatsInFlight = true;
       try {
         const res = await fetch('/api/chats');
         if (!res.ok) return;
@@ -2532,6 +2553,12 @@
         }
       } catch (err) {
         console.error('Fetch chats error:', err);
+      } finally {
+        fetchChatsInFlight = false;
+        if (fetchChatsPending) {
+          fetchChatsPending = false;
+          scheduleFetchChats(600);
+        }
       }
     }
 
@@ -2711,6 +2738,41 @@
       `;
     }
 
+    function scheduleRenderChatList(delayMs = 150) {
+      if (renderChatListTimer) return;
+      renderChatListTimer = setTimeout(() => {
+        renderChatListTimer = null;
+        renderChatList();
+      }, delayMs);
+    }
+
+    function scheduleRenderMessagesList(shouldScrollToBottom = false) {
+      pendingMessagesScroll = pendingMessagesScroll || shouldScrollToBottom;
+      if (renderMessagesTimer) return;
+      renderMessagesTimer = setTimeout(() => {
+        const scroll = pendingMessagesScroll;
+        pendingMessagesScroll = false;
+        renderMessagesTimer = null;
+        renderMessagesList(scroll);
+      }, 60);
+    }
+
+    function loadMoreChats(sec) {
+      chatRenderLimits[sec] = (chatRenderLimits[sec] || 80) + 100;
+      renderChatList();
+    }
+
+    function renderSectionItems(items, sec, isGroup, isBroadcast) {
+      const limit = chatRenderLimits[sec] || 80;
+      const visible = items.slice(0, limit);
+      const remaining = items.length - visible.length;
+      let html = visible.map(i => renderChatItem(i, isGroup, isBroadcast)).join('');
+      if (remaining > 0) {
+        html += `<button class="btn btn-secondary" style="width:100%;margin:8px 0 4px;padding:7px 10px;font-size:12px;justify-content:center;" onclick="loadMoreChats('${sec}')">Show ${Math.min(remaining, 100)} more (${remaining} remaining)</button>`;
+      }
+      return html;
+    }
+
     function renderChatList() {
       const listEl = document.getElementById('chat-items-list');
       const search = (document.getElementById('chat-search-input').value || '').toLowerCase().trim();
@@ -2741,7 +2803,7 @@
           `;
           if (!isCollapsed) {
             html += dms.length
-              ? dms.map(i => renderChatItem(i, false, false)).join('')
+              ? renderSectionItems(dms, 'dms', false, false)
               : `<div style="padding:10px 14px;color:var(--text-muted);font-size:11.5px;font-style:italic;">No direct messages yet</div>`;
           }
         }
@@ -2760,7 +2822,7 @@
           `;
           if (!isCollapsed) {
             html += groups.length
-              ? groups.map(i => renderChatItem(i, true, false)).join('')
+              ? renderSectionItems(groups, 'groups', true, false)
               : `<div style="padding:10px 14px;color:var(--text-muted);font-size:11.5px;font-style:italic;">No groups found</div>`;
           }
         }
@@ -2779,7 +2841,7 @@
           `;
           if (!isCollapsed) {
             html += broadcasts.length
-              ? broadcasts.map(i => renderChatItem(i, false, true)).join('')
+              ? renderSectionItems(broadcasts, 'broadcasts', false, true)
               : `<div style="padding:10px 14px;color:var(--text-muted);font-size:11.5px;font-style:italic;">No channel broadcasts</div>`;
           }
         }
@@ -2793,31 +2855,32 @@
           listEl.innerHTML = `<div style="padding:30px;text-align:center;color:var(--text-dim);font-size:13px;">No direct messages found.</div>`;
           return;
         }
-        listEl.innerHTML = dms.map(i => renderChatItem(i, false, false)).join('');
+        listEl.innerHTML = renderSectionItems(dms, 'dms', false, false);
       } else if (currentChatFilter === 'groups') {
         if (!groups.length) {
           listEl.innerHTML = `<div style="padding:30px;text-align:center;color:var(--text-dim);font-size:13px;">No group chats found.</div>`;
           return;
         }
-        listEl.innerHTML = groups.map(i => renderChatItem(i, true, false)).join('');
+        listEl.innerHTML = renderSectionItems(groups, 'groups', true, false);
       } else if (currentChatFilter === 'channels') {
         if (!broadcasts.length) {
           listEl.innerHTML = `<div style="padding:30px;text-align:center;color:var(--text-dim);font-size:13px;">No channel broadcasts found.</div>`;
           return;
         }
-        listEl.innerHTML = broadcasts.map(i => renderChatItem(i, false, true)).join('');
+        listEl.innerHTML = renderSectionItems(broadcasts, 'broadcasts', false, true);
       } else if (currentChatFilter === 'admin-only') {
         const adminGroups = groups.filter(g => g.isAnnounce);
         if (!adminGroups.length) {
           listEl.innerHTML = `<div style="padding:30px;text-align:center;color:var(--text-dim);font-size:13px;">No admin-only groups found.</div>`;
           return;
         }
-        listEl.innerHTML = adminGroups.map(i => renderChatItem(i, true, false)).join('');
+        listEl.innerHTML = renderSectionItems(adminGroups, 'groups', true, false);
       }
     }
 
     // Auto-update relative times every 30 seconds
     setInterval(() => {
+      if (!document.getElementById('tab-chats')?.classList.contains('active')) return;
       document.querySelectorAll('.chat-item[data-last-active]').forEach(el => {
         const raw = el.getAttribute('data-last-active');
         const timeEl = el.querySelector('.chat-item-time');
@@ -5560,6 +5623,17 @@
       document.getElementById('cmd-terminal-box').innerHTML = '[Terminal Cleared]';
     }
 
+    function appendTerminalBlock(terminal, html) {
+      if (!terminal) return;
+      const line = document.createElement('div');
+      line.innerHTML = html;
+      terminal.appendChild(line);
+      while (terminal.childNodes.length > 250) {
+        terminal.removeChild(terminal.firstChild);
+      }
+      terminal.scrollTop = terminal.scrollHeight;
+    }
+
     async function executeCommandsBatch() {
       const text = document.getElementById('cmd-multi-input').value.trim();
       if (!text) {
@@ -5577,7 +5651,7 @@
       btn.innerHTML = 'Executing Batch...';
 
       const commands = text.split('\n').map(l => l.trim()).filter(Boolean);
-      terminal.innerHTML += `\n\n[${new Date().toLocaleTimeString()}] 🚀 Initiating batch of ${commands.length} commands...`;
+      appendTerminalBlock(terminal, `[${new Date().toLocaleTimeString()}] 🚀 Initiating batch of ${commands.length} commands...`);
 
       try {
         const res = await fetch('/api/commands/execute', {
@@ -5594,25 +5668,26 @@
         const data = await res.json();
         if (data.success && data.results) {
           for (const item of data.results) {
-            const time = new Date().toLocaleTimeString();
             if (item.success) {
-              terminal.innerHTML += `\n<span class="terminal-cmd">${escapeHtml(item.command)}</span> <span class="terminal-success">[OK ${item.durationMs}ms]</span>`;
-              if (item.outputs && item.outputs.length) {
-                terminal.innerHTML += `\n${escapeHtml(item.outputs.join('\n\n'))}`;
-              } else {
-                terminal.innerHTML += `\n(Command executed with no text output)`;
-              }
+              const out = item.outputs && item.outputs.length
+                ? escapeHtml(item.outputs.join('\n\n'))
+                : '(Command executed with no text output)';
+              appendTerminalBlock(
+                terminal,
+                `<span class="terminal-cmd">${escapeHtml(item.command)}</span> <span class="terminal-success">[OK ${item.durationMs}ms]</span>\n${out}`
+              );
             } else {
-              terminal.innerHTML += `\n<span class="terminal-cmd">${escapeHtml(item.command)}</span> <span class="terminal-error">[ERROR ${item.durationMs}ms]</span>`;
-              terminal.innerHTML += `\n${escapeHtml(item.error || 'Execution failed')}`;
+              appendTerminalBlock(
+                terminal,
+                `<span class="terminal-cmd">${escapeHtml(item.command)}</span> <span class="terminal-error">[ERROR ${item.durationMs}ms]</span>\n${escapeHtml(item.error || 'Execution failed')}`
+              );
             }
           }
-          terminal.scrollTop = terminal.scrollHeight;
         } else {
-          terminal.innerHTML += `\n<span class="terminal-error">Batch Error: ${escapeHtml(data.error || 'Request failed')}</span>`;
+          appendTerminalBlock(terminal, `<span class="terminal-error">Batch Error: ${escapeHtml(data.error || 'Request failed')}</span>`);
         }
       } catch (err) {
-        terminal.innerHTML += `\n<span class="terminal-error">Network Error: ${escapeHtml(err.message)}</span>`;
+        appendTerminalBlock(terminal, `<span class="terminal-error">Network Error: ${escapeHtml(err.message)}</span>`);
       } finally {
         btn.disabled = false;
         btn.innerHTML = '<span>🚀 Execute Batch Commands</span>';
@@ -5622,17 +5697,20 @@
     function populateDestinationDropdowns() {
       const select = document.getElementById('cmd-target-jid');
       if (!select) return;
-      select.innerHTML = '<option value="">-- Run Privately (Dashboard Terminal Only) --</option>';
+      const prevValue = select.value;
+      const options = ['<option value="">-- Run Privately (Dashboard Terminal Only) --</option>'];
 
       for (const g of (chatsCache.groups || [])) {
-        select.innerHTML += `<option value="${g.id}">Group: ${escapeHtml(g.name)}</option>`;
+        options.push(`<option value="${escapeHtml(g.id)}">Group: ${escapeHtml(g.name)}</option>`);
       }
-      for (const d of (chatsCache.directChats || [])) {
-        select.innerHTML += `<option value="${d.id}">DM: ${escapeHtml(d.savedName || d.name)}</option>`;
+      for (const d of (chatsCache.directChats || []).slice(0, 400)) {
+        options.push(`<option value="${escapeHtml(d.id)}">DM: ${escapeHtml(d.savedName || d.name)}</option>`);
       }
       for (const b of (chatsCache.broadcasts || [])) {
-        select.innerHTML += `<option value="${b.id}">Channel: ${escapeHtml(b.name)}</option>`;
+        options.push(`<option value="${escapeHtml(b.id)}">Channel: ${escapeHtml(b.name)}</option>`);
       }
+      select.innerHTML = options.join('');
+      if (prevValue) select.value = prevValue;
     }
 
     // -------------------------------------------------------------------------
@@ -5831,15 +5909,20 @@
       });
       socket.on('bot:connected', () => {
         checkStatus();
-        fetchChats();
       });
       socket.on('bot:disconnected', () => checkStatus());
 
       socket.on('bot:activity', (activity) => {
         const log = document.getElementById('sys-activity-log');
-        const time = new Date().toLocaleTimeString();
-        log.innerHTML += `\n[${time}] ${escapeHtml(JSON.stringify(activity))}`;
-        log.scrollTop = log.scrollHeight;
+        if (log) {
+          const line = document.createElement('div');
+          line.textContent = `[${new Date().toLocaleTimeString()}] ${JSON.stringify(activity)}`;
+          log.appendChild(line);
+          while (log.childNodes.length > 200) {
+            log.removeChild(log.firstChild);
+          }
+          log.scrollTop = log.scrollHeight;
+        }
 
         if (activity && ['queue:drained', 'queue:sent', 'queue:unlocked'].includes(activity.type)) {
           if (selectedChat && selectedChat.id === activity.groupJid) {
@@ -5859,9 +5942,9 @@
         if (targetChat) {
           targetChat.lastActive = msg.timestamp || new Date().toISOString();
           targetChat.lastMessage = snippet;
-          renderChatList();
+          scheduleRenderChatList(180);
         } else {
-          fetchChats();
+          scheduleFetchChats(1000);
         }
 
         if (selectedChat && msg.chatJid === selectedChat.id) {
@@ -5870,15 +5953,18 @@
             currentMessages[existingIdx] = msg;
           } else {
             currentMessages.push(msg);
+            if (currentMessages.length > 200) {
+              currentMessages.shift();
+            }
           }
           const bodyEl = document.getElementById('chat-view-body-el');
           const isAtBottom = bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight < 140;
-          renderMessagesList(isAtBottom);
+          scheduleRenderMessagesList(isAtBottom);
         }
       });
 
       socket.on('contacts:updated', () => {
-        fetchChats();
+        scheduleFetchChats(800);
       });
 
       socket.on('chat:message-info', (data) => {
