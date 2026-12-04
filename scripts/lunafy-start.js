@@ -1,42 +1,11 @@
 #!/usr/bin/env node
 const { spawn, spawnSync } = require('node:child_process');
-const { existsSync, mkdirSync, readFileSync } = require('node:fs');
+const { existsSync, mkdirSync } = require('node:fs');
 const path = require('node:path');
+const { enabled, loadDotEnv } = require('./env-loader');
 
 const root = path.resolve(__dirname, '..');
 const shell = process.platform === 'win32';
-
-function loadDotEnv() {
-  const envPath = path.join(root, '.env');
-  if (!existsSync(envPath)) return;
-
-  const lines = readFileSync(envPath, 'utf8').split(/\r?\n/);
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-
-    const equalsAt = trimmed.indexOf('=');
-    if (equalsAt < 1) continue;
-
-    const key = trimmed.slice(0, equalsAt).trim();
-    let value = trimmed.slice(equalsAt + 1).trim();
-
-    if (
-      (value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'"))
-    ) {
-      value = value.slice(1, -1);
-    }
-
-    process.env[key] ??= value;
-  }
-}
-
-function enabled(name, fallback = true) {
-  const value = process.env[name];
-  if (value === undefined || value === '') return fallback;
-  return !['0', 'false', 'no', 'off'].includes(value.toLowerCase());
-}
 
 function run(command, args) {
   console.log(`> ${command} ${args.join(' ')}`);
@@ -188,16 +157,31 @@ function startBot() {
   });
 }
 
-try {
-  loadDotEnv();
+async function main() {
+  loadDotEnv(root);
   updateFromGit();
   installDependencies();
   generatePrisma();
   buildProject();
   ensureRuntimeDirs();
+
+  // Require after updateFromGit/installDependencies so fresh updates take effect on the same boot.
+  const { ensureMediaBinaries } = require('./media-binaries');
+  await ensureMediaBinaries({
+    root,
+    autoInstall: enabled('AUTO_INSTALL_MEDIA_BINARIES', process.platform === 'linux'),
+  });
+
+  if (enabled('AUTO_DOCTOR_CHECK', true)) {
+    const { runDoctor } = require('./doctor');
+    await runDoctor({ root, print: true });
+  }
+
   startBot();
-} catch (error) {
+}
+
+main().catch((error) => {
   console.error('Startup failed.');
   console.error(error instanceof Error ? error.stack || error.message : error);
   process.exit(1);
-}
+});

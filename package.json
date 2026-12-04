@@ -9,6 +9,8 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "start:lunafy": "node start.js",
+    "doctor": "node scripts/doctor.js",
+    "binaries:install": "node scripts/media-binaries.js",
     "lint": "eslint src --ext .ts",
     "format": "prettier --write \"src/**/*.ts\""
   },
