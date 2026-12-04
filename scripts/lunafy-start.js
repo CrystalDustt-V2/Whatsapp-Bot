@@ -83,8 +83,23 @@ function updateFromGit() {
     return;
   }
 
+  // Avoid spurious permission diffs from panel file managers/archives during ff-only merges.
+  const target = `${remote}/${branch}`;
   run('git', ['fetch', '--prune', remote]);
-  run('git', ['merge', '--ff-only', `${remote}/${branch}`]);
+
+  if (enabled('GIT_FORCE_RESET', false)) {
+    spawnSync('git', ['config', 'core.fileMode', 'false'], {
+      cwd: root,
+      env: process.env,
+      shell,
+      stdio: 'ignore',
+    });
+    console.log(`Force resetting tracked files to ${target} (GIT_FORCE_RESET=true)...`);
+    run('git', ['reset', '--hard', target]);
+    return;
+  }
+
+  run('git', ['-c', 'core.fileMode=false', 'merge', '--ff-only', target]);
 }
 
 function installDependencies() {
