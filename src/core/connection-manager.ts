@@ -4,6 +4,8 @@ import {
   AuthenticationState,
   DisconnectReason,
   fetchLatestWaWebVersion,
+  GroupMetadata,
+  makeCacheableSignalKeyStore,
   useMultiFileAuthState,
   WASocket,
 } from '@whiskeysockets/baileys';
@@ -11,6 +13,7 @@ import { Boom } from '@hapi/boom';
 import qrcode from 'qrcode';
 import logger from './logger';
 import config from '../config';
+import { MessageContentStore, normalizeOutgoingSelfJid, TtlCacheStore } from './baileys-session-store';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -51,6 +54,11 @@ export class ConnectionManager {
   private lastDisconnectReason?: number;
   private lastAuthError?: string;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private readonly messageStore = new MessageContentStore(2000);
+  private readonly msgRetryCounterCache = new TtlCacheStore(60 * 60 * 1000, 4000);
+  private readonly userDevicesCache = new TtlCacheStore(5 * 60 * 1000, 2000);
+  private readonly signalKeyCache = new TtlCacheStore(5 * 60 * 1000, 8000);
+  private readonly groupMetadataCache = new TtlCacheStore(5 * 60 * 1000, 500);
 
   constructor(options: ConnectionManagerOptions = {}) {
     this.options = {
@@ -144,7 +152,16 @@ export class ConnectionManager {
     };
   }
 
+  private clearSessionCaches(): void {
+    this.messageStore.clear();
+    this.msgRetryCounterCache.flushAll();
+    this.userDevicesCache.flushAll();
+    this.signalKeyCache.flushAll();
+    this.groupMetadataCache.flushAll();
+  }
+
   purgeSessionAuthFiles(): void {
+    this.clearSessionCaches();
     const sessionDir = this.options.sessionPath!;
     try {
       if (fs.existsSync(sessionDir)) {
@@ -206,20 +223,31 @@ export class ConnectionManager {
       logger.info({ version, isLatest }, 'Using WhatsApp Web version');
     }
 
+    const baileysLogger = logger.child({ class: 'baileys' }, { level: process.env.BAILEYS_LOG_LEVEL || 'warn' });
+
     const sock = makeWASocket({
-      auth: state,
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(state.keys, baileysLogger, this.signalKeyCache),
+      },
+      logger: baileysLogger,
       version,
       browser: Browsers.ubuntu('Chrome'),
       syncFullHistory: true,
       markOnlineOnConnect: false,
       qrTimeout: 60000,
       generateHighQualityLinkPreview: false,
+      msgRetryCounterCache: this.msgRetryCounterCache,
+      userDevicesCache: this.userDevicesCache,
+      getMessage: async (key) => this.messageStore.get(key),
+      cachedGroupMetadata: async (jid) => this.groupMetadataCache.get<GroupMetadata>(jid),
       appStateMacVerification: {
         patch: false,
         snapshot: false,
       },
       shouldIgnoreJid: (jid) => Boolean(jid && config.IGNORE_NEWSLETTER_MESSAGES && jid.endsWith('@newsletter')),
     });
+    this.wrapSocket(sock, state);
     this.socket = sock;
 
     sock.ev.on('creds.update', saveCreds);
@@ -301,6 +329,71 @@ export class ConnectionManager {
     });
 
     return sock;
+  }
+
+  private wrapSocket(sock: WASocket, state: AuthenticationState): void {
+    const origSendMessage = sock.sendMessage.bind(sock);
+    sock.sendMessage = async (jid, content, options) => {
+      const me = sock.user || state.creds.me;
+      const targetJid = normalizeOutgoingSelfJid(jid, me);
+      let nextOptions = options;
+      if (targetJid !== jid && options?.quoted?.key?.remoteJid) {
+        const quotedRemote = normalizeOutgoingSelfJid(options.quoted.key.remoteJid, me);
+        if (quotedRemote !== options.quoted.key.remoteJid) {
+          nextOptions = {
+            ...options,
+            quoted: {
+              ...options.quoted,
+              key: {
+                ...options.quoted.key,
+                remoteJid: quotedRemote,
+              },
+            },
+          };
+        }
+      }
+
+      const sent = await origSendMessage(targetJid, content, nextOptions);
+      this.messageStore.remember(sent);
+      return sent;
+    };
+
+    const origGroupMetadata = sock.groupMetadata.bind(sock);
+    sock.groupMetadata = async (jid) => {
+      const metadata = await origGroupMetadata(jid);
+      if (metadata?.id) {
+        this.groupMetadataCache.set(metadata.id, metadata);
+      }
+      return metadata;
+    };
+
+    sock.ev.on('messages.upsert', ({ messages }) => {
+      for (const msg of messages) {
+        this.messageStore.remember(msg);
+      }
+    });
+
+    sock.ev.on('groups.upsert', (groups) => {
+      for (const group of groups) {
+        if (group.id) {
+          this.groupMetadataCache.set(group.id, group);
+        }
+      }
+    });
+
+    sock.ev.on('groups.update', (updates) => {
+      for (const update of updates) {
+        if (update.id) {
+          this.groupMetadataCache.del(update.id);
+        }
+      }
+    });
+
+    sock.ev.on('group-participants.update', ({ id }) => {
+      if (id) {
+        this.groupMetadataCache.del(id);
+      }
+    });
   }
 
   getSocket(): WASocket | null {
