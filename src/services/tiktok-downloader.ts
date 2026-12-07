@@ -89,8 +89,61 @@ async function readDownloadedFile(dir: string, prefix: string, maxBytes: number,
   return { buffer: await readFile(filePath), name: file };
 }
 
+import config from '../config';
 import mediaCache from './media-cache';
 import { downloadCobaltVideo, downloadCobaltAudio, isCobaltFallbackEnabled } from './cobalt-service';
+import {
+  downloadInvidiousMedia,
+  downloadPipedMedia,
+  getYouTubeFallbackOrder,
+  isYouTubeUrl,
+  searchYouTubeFallback,
+} from './yt-fallback-downloader';
+
+async function tryFallbackDownloaders(
+  url: string,
+  mode: 'video',
+): Promise<(DownloadedVideo & { info?: DownloadedMediaInfo }) | null>;
+async function tryFallbackDownloaders(
+  url: string,
+  mode: 'audio',
+): Promise<(DownloadedAudio & { info?: DownloadedMediaInfo }) | null>;
+async function tryFallbackDownloaders(
+  url: string,
+  mode: 'audio' | 'video',
+): Promise<((DownloadedVideo | DownloadedAudio) & { info?: DownloadedMediaInfo }) | null> {
+  const ytUrl = isYouTubeUrl(url);
+  for (const backend of getYouTubeFallbackOrder()) {
+    if (backend === 'cobalt') {
+      if (!isCobaltFallbackEnabled()) continue;
+      logger.info({ url, mode }, `yt-dlp ${mode} download failed, attempting Cobalt fallback...`);
+      try {
+        const result = mode === 'video' ? await downloadCobaltVideo(url) : await downloadCobaltAudio(url);
+        if (result) return result;
+      } catch (fallbackErr: any) {
+        logger.warn({ url, mode, error: fallbackErr?.message }, `Cobalt ${mode} fallback failed`);
+      }
+      continue;
+    }
+
+    if ((backend === 'piped' || backend === 'invidious') && config.YT_FALLBACK_ENABLED && ytUrl) {
+      const label = backend === 'piped' ? 'Piped' : 'Invidious';
+      logger.info({ url, mode }, `yt-dlp ${mode} download failed, attempting ${label} fallback...`);
+      try {
+        const result = backend === 'piped'
+          ? await downloadPipedMedia(url, mode)
+          : await downloadInvidiousMedia(url, mode);
+        if (result) return result;
+      } catch (fallbackErr: any) {
+        if (/duration exceeds/i.test(fallbackErr?.message || '')) {
+          throw fallbackErr;
+        }
+        logger.warn({ url, mode, error: fallbackErr?.message }, `${label} ${mode} fallback failed`);
+      }
+    }
+  }
+  return null;
+}
 
 let missingCookiesWarnedFor: string | null = null;
 
@@ -145,11 +198,11 @@ async function runYtDlp(args: string[]): Promise<string> {
     const stdout = tail(err?.stdout || '');
     const fullErr = `${stderr}\n${stdout}`;
 
-    // Strategy 2: If YouTube returned "The page needs to be reloaded" or JS signature failure, retry with web_embedded/web_safari
+    // Strategy 2: If YouTube returned "The page needs to be reloaded" or JS signature failure, retry with modern alternative player clients
     if (/The page needs to be reloaded|signature solving failed|challenge solving failed/i.test(fullErr)) {
       logger.info('yt-dlp encountered YouTube player reload challenge, retrying with alternative player clients...');
       try {
-        return await executeYtDlpOnce(args, { useCookies: cookiesAvailable, playerClient: 'web_embedded,web_safari,mweb' });
+        return await executeYtDlpOnce(args, { useCookies: cookiesAvailable, playerClient: 'tv,android_vr,web_embedded,web_safari,mweb' });
       } catch {
         // Fall through to cookieless fallback or error classification
       }
@@ -247,15 +300,28 @@ function parseJsonLines(stdout: string): YtDlpSearchResult[] {
 }
 
 export async function searchYtDlp(input: string, limit = 5): Promise<YtDlpSearchResult[]> {
-  const stdout = await runYtDlp([
-    '--dump-json',
-    '--flat-playlist',
-    '--playlist-end',
-    String(limit),
-    input,
-  ]);
+  try {
+    const stdout = await runYtDlp([
+      '--dump-json',
+      '--flat-playlist',
+      '--playlist-end',
+      String(limit),
+      input,
+    ]);
 
-  return parseJsonLines(stdout);
+    return parseJsonLines(stdout);
+  } catch (err: any) {
+    const ytMatch = input.match(/^ytsearch\d*:(.+)$/i);
+    if (config.YT_FALLBACK_ENABLED && ytMatch) {
+      const query = ytMatch[1].trim();
+      logger.info({ query, error: err?.message }, 'yt-dlp YouTube search failed, attempting Piped/Invidious fallback...');
+      const fallbackResults = await searchYouTubeFallback(query, limit);
+      if (fallbackResults.length > 0) {
+        return fallbackResults;
+      }
+    }
+    throw err;
+  }
 }
 
 function audioMimeType(fileName: string): string {
@@ -314,17 +380,10 @@ export async function downloadYtDlpVideoFile(url: string): Promise<DownloadedVid
     mediaCache.setVideo(url, result);
     return result;
   } catch (err: any) {
-    if (isCobaltFallbackEnabled()) {
-      logger.info({ url, error: err?.message }, 'yt-dlp video download failed, attempting Cobalt fallback...');
-      try {
-        const cobaltResult = await downloadCobaltVideo(url);
-        if (cobaltResult) {
-          mediaCache.setVideo(url, cobaltResult);
-          return cobaltResult;
-        }
-      } catch (cobaltErr: any) {
-        logger.warn({ url, error: cobaltErr?.message }, 'Cobalt video fallback failed');
-      }
+    const fallbackResult = await tryFallbackDownloaders(url, 'video');
+    if (fallbackResult) {
+      mediaCache.setVideo(url, fallbackResult);
+      return fallbackResult;
     }
     throw err;
   } finally {
@@ -374,17 +433,10 @@ export async function downloadYtDlpAudioFile(url: string): Promise<DownloadedAud
     mediaCache.setAudio(url, result);
     return result;
   } catch (err: any) {
-    if (isCobaltFallbackEnabled()) {
-      logger.info({ url, error: err?.message }, 'yt-dlp audio download failed, attempting Cobalt fallback...');
-      try {
-        const cobaltResult = await downloadCobaltAudio(url);
-        if (cobaltResult) {
-          mediaCache.setAudio(url, cobaltResult);
-          return cobaltResult;
-        }
-      } catch (cobaltErr: any) {
-        logger.warn({ url, error: cobaltErr?.message }, 'Cobalt audio fallback failed');
-      }
+    const fallbackResult = await tryFallbackDownloaders(url, 'audio');
+    if (fallbackResult) {
+      mediaCache.setAudio(url, fallbackResult);
+      return fallbackResult;
     }
     throw err;
   } finally {
@@ -426,4 +478,12 @@ export const downloadTikTokVideo = downloadYtDlpVideo;
 export const downloadTikTokVideoFile = downloadYtDlpVideoFile;
 export const downloadTikTokAudio = downloadYtDlpAudio;
 export const downloadTikTokAudioFile = downloadYtDlpAudioFile;
-export { downloadCobaltVideo, downloadCobaltAudio, isCobaltFallbackEnabled };
+export {
+  downloadCobaltVideo,
+  downloadCobaltAudio,
+  isCobaltFallbackEnabled,
+  downloadInvidiousMedia,
+  downloadPipedMedia,
+  searchYouTubeFallback,
+  isYouTubeUrl,
+};

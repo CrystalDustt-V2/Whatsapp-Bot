@@ -4,6 +4,7 @@ import config from '../config';
 import type { BotContext, Command } from '../types';
 import { CommandCategory } from '../types';
 import { formatUsageError, formatFailed, formatSuccess } from '../core/response-formatter';
+import { hydrateEconomyPlayersFromDb, syncEconomyPlayersToDb } from '../database/bot-persistence';
 
 export type SkillName = 'hunting' | 'crafting' | 'farming' | 'fishing' | 'mining' | 'combat';
 
@@ -204,6 +205,40 @@ function loadState(): EconomyState {
 function saveState(state: EconomyState): void {
   fs.mkdirSync(path.dirname(DATA_PATH), { recursive: true });
   fs.writeFileSync(DATA_PATH, JSON.stringify(state, null, 2));
+  syncEconomyPlayersToDb(state.players);
+}
+
+export async function hydrateEconomyFromDatabase(): Promise<number> {
+  const dbPlayers = await hydrateEconomyPlayersFromDb();
+  const entries = Object.entries(dbPlayers);
+  if (entries.length === 0) return 0;
+
+  const state = loadState();
+  let restored = 0;
+  for (const [jid, dbPlayer] of entries) {
+    if (!state.players[jid]) {
+      state.players[jid] = {
+        ...dbPlayer,
+        tools: { rod: 0, pickaxe: 0, sword: 0, hoe: 0 },
+        skills: {
+          hunting: dbPlayer.skills?.hunting || 0,
+          crafting: dbPlayer.skills?.crafting || 0,
+          farming: dbPlayer.skills?.farming || 0,
+          fishing: dbPlayer.skills?.fishing || 0,
+          mining: dbPlayer.skills?.mining || 0,
+          combat: dbPlayer.skills?.combat || 0,
+        },
+        stats: { hunts: 0, fishes: 0, mines: 0, farms: 0, bossWins: 0 },
+        cooldowns: {},
+      };
+      restored += 1;
+    }
+  }
+  if (restored > 0) {
+    fs.mkdirSync(path.dirname(DATA_PATH), { recursive: true });
+    fs.writeFileSync(DATA_PATH, JSON.stringify(state, null, 2));
+  }
+  return restored;
 }
 
 function today(): string {

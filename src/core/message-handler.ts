@@ -17,6 +17,7 @@ import type { BotContext } from '../types';
 import { formatCommandHelp } from './command-help';
 import { commandRegistry } from './command-registry';
 import logger from './logger';
+import { recordCommandUsageToDb } from '../database/bot-persistence';
 
 const MAX_SEEN_MESSAGES = 5000;
 const seenMessages = new Set<string>();
@@ -321,6 +322,7 @@ export class MessageHandler {
       };
 
       await command.execute(ctx);
+      recordCommandUsageToDb(command.name, sender, message);
       logger.info(
         logContext,
         `Command completed: ${commandName}`

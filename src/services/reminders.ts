@@ -18,11 +18,18 @@ export interface Reminder {
 export const MAX_REMINDER_MS = 7 * 24 * 60 * 60 * 1000;
 export const MAX_REMINDER_TEXT = 1000;
 
+export interface ReminderPersistenceHooks {
+  onSave?: (reminder: Reminder) => void;
+  onSent?: (id: string) => void;
+  onCancel?: (id: string) => void;
+}
+
 export class ReminderService {
   private reminders = new Map<string, Reminder>();
   private socket?: Pick<WASocket, 'sendMessage'>;
   private timer?: NodeJS.Timeout;
   private delivering = false;
+  private hooks?: ReminderPersistenceHooks;
 
   constructor(private file: string) {
     if (!fs.existsSync(file)) return;
@@ -47,6 +54,26 @@ export class ReminderService {
     this.reminders = next;
   }
 
+  setPersistenceHooks(hooks?: ReminderPersistenceHooks): void {
+    this.hooks = hooks;
+  }
+
+  hydrateMissing(items: Reminder[]): number {
+    if (!items.length) return 0;
+    const next = new Map(this.reminders);
+    let added = 0;
+    for (const item of items) {
+      if (!item?.id || next.has(item.id) || next.size >= 100) continue;
+      if (!item.chatJid || !item.ownerId || !item.ownerJid || !item.text || !Number.isFinite(item.dueAt)) continue;
+      next.set(item.id, { ...item });
+      added += 1;
+    }
+    if (added > 0) {
+      this.save(next);
+    }
+    return added;
+  }
+
   add(input: Omit<Reminder, 'id' | 'nextAttemptAt'>): Reminder {
     if (this.reminders.size >= 100) throw new Error('Reminder queue is full. Try again later.');
     if (!input.text.trim() || input.text.length > MAX_REMINDER_TEXT ||
@@ -55,6 +82,7 @@ export class ReminderService {
     }
     const reminder = { ...input, id: randomUUID() };
     this.save(new Map(this.reminders).set(reminder.id, reminder));
+    this.hooks?.onSave?.({ ...reminder });
     return { ...reminder };
   }
 
@@ -69,6 +97,7 @@ export class ReminderService {
     const next = new Map(this.reminders);
     next.delete(id);
     this.save(next);
+    this.hooks?.onCancel?.(id);
     return true;
   }
 
@@ -103,6 +132,7 @@ export class ReminderService {
           const next = new Map(this.reminders);
           next.delete(item.id);
           this.save(next);
+          this.hooks?.onSent?.(item.id);
         } catch (err) {
           logger.warn({ err, reminderId: item.id }, 'Reminder retained for retry');
           if (!this.reminders.has(item.id)) continue;

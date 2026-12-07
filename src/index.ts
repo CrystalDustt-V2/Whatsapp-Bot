@@ -35,10 +35,39 @@ import { MessageHandler } from './core/message-handler';
 import { ensureSoundStickerProtoPatch } from './services/sound-sticker-proto';
 import { syncContacts, triggerFullContactSync } from './services/message-memory';
 import { getReminderService } from './services/reminders';
+import { connectDatabase, disconnectDatabase } from './database';
+import {
+  deleteReminderFromDb,
+  flushDatabaseWrites,
+  hydratePendingRemindersFromDb,
+  markReminderSentInDb,
+  recordLogToDb,
+  syncReminderToDb,
+} from './database/bot-persistence';
+import { hydrateEconomyFromDatabase } from './commands/economy';
 
 async function main() {
   ensureSoundStickerProtoPatch();
   logger.info('Starting WhatsApp Hybrid Bot...');
+
+  const dbConnected = await connectDatabase();
+  const reminderService = getReminderService();
+  reminderService.setPersistenceHooks({
+    onSave: (item) => syncReminderToDb(item),
+    onSent: (id) => markReminderSentInDb(id),
+    onCancel: (id) => deleteReminderFromDb(id),
+  });
+
+  if (dbConnected) {
+    const [restoredPlayers, restoredReminders] = await Promise.all([
+      hydrateEconomyFromDatabase(),
+      hydratePendingRemindersFromDb().then((items) => reminderService.hydrateMissing(items)),
+    ]);
+    if (restoredPlayers > 0 || restoredReminders > 0) {
+      logger.info({ restoredPlayers, restoredReminders }, 'Hydrated persisted records from PostgreSQL');
+    }
+    recordLogToDb('startup', 'Bot started with PostgreSQL persistence enabled');
+  }
 
   loadCommands();
 
@@ -264,6 +293,12 @@ async function main() {
   });
 
   apiServer.setConnectionManager(connectionManager);
+
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.once(signal, () => {
+      void flushDatabaseWrites().finally(() => disconnectDatabase());
+    });
+  }
 
   await connectionManager.connect();
 }

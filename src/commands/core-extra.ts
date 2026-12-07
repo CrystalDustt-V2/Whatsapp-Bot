@@ -1,6 +1,7 @@
 import config from '../config';
 import { commandRegistry } from '../core/command-registry';
 import { getBotInfo } from '../services/bot-info';
+import { collectRuntimeHealth, healthBadge } from '../services/runtime-health';
 import { Command, CommandCategory } from '../types';
 
 export const BotCommand: Command = {
@@ -50,21 +51,18 @@ export const StatusCommand: Command = {
     const info = getBotInfo();
     const mem = process.memoryUsage();
     const formatMb = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    const health = await collectRuntimeHealth();
 
     const lines = [
       `⚡ *Bot System Status*`,
       `• State: 🟢 *Online & Operational*`,
-      `• Uptime: ⏱️ *${info.uptime}*`,
+      `• Uptime: ⏱️ *${info.uptime}* (Checks: ${health.checkedInMs}ms)`,
       `• Total Commands: 📦 *${info.commandCount} loaded*`,
       `• Prefix: \`${info.prefix}\``,
       `• Memory: 💾 *RSS: ${formatMb(mem.rss)}* | Heap: ${formatMb(mem.heapUsed)} / ${formatMb(mem.heapTotal)}`,
       `• Environment: Node.js ${process.version} (${process.platform})`,
-      `\n🧩 *Module Health:*`,
-      `• 🤖 AI Service: 🟢 Operational`,
-      `• 🎵 Media & Downloader: 🟢 Operational`,
-      `• 💰 Economy & RPG: 🟢 Operational`,
-      `• 🔍 Search Engine: 🟢 Operational`,
-      `• 🗑️ Deleted Recovery: 🟢 Operational`,
+      `\n🧩 *Live Integration Health:*`,
+      ...health.items.map((item) => `• ${item.label}: ${healthBadge(item.level)} ${item.detail}`),
       `\n📊 Dashboard: ${info.dashboardUrl || 'Active'}`,
     ];
 

@@ -3,6 +3,19 @@ import * as path from 'path';
 import { randomUUID } from 'crypto';
 import sharp from 'sharp';
 import config from '../config';
+import logger from '../core/logger';
+import { deleteStickerPackFromDb, recordLogToDb, syncStickerPackToDb } from '../database/bot-persistence';
+import {
+  buildPublicPackUrl,
+  isPackWebsiteSyncConfigured,
+  pushWebsitePackMetadata,
+  pushWebsiteSticker,
+  registerWebsiteAccountLink,
+  removeWebsitePack,
+  removeWebsiteSticker,
+  resolveRemotePackId,
+  syncPackWithWebsite,
+} from '../services/pack-website-sync';
 import { stickerEngine } from '../services/sticker-engine';
 import {
   NoAudioTrackError,
@@ -33,6 +46,8 @@ type PackSticker = {
   audioBytes?: number;
   audioSeconds?: number;
   isAnimated?: boolean;
+  remoteSynced?: boolean;
+  remoteFileUrl?: string;
   createdAt: string;
 };
 
@@ -40,6 +55,8 @@ type StickerPack = {
   id: string;
   name: string;
   category?: string;
+  remoteId?: string;
+  lastSyncedAt?: string;
   createdAt: string;
   updatedAt: string;
   stickers: PackSticker[];
@@ -121,7 +138,41 @@ function parseNameCategory(raw: string): { name: string; category?: string } {
 
 function formatPack(pack: StickerPack): string {
   const soundCount = pack.stickers.filter((s) => Boolean(s.audioFileName)).length;
-  return `${pack.name} (${pack.id})\nCategory: ${pack.category || '-'}\nStickers: ${pack.stickers.length} (Sound: ${soundCount})\nUpdated: ${pack.updatedAt.slice(0, 10)}`;
+  const webLine = pack.remoteId ? `\nWebsite: ${buildPublicPackUrl(pack.remoteId)}` : '';
+  return `${pack.name} (${pack.id})\nCategory: ${pack.category || '-'}\nStickers: ${pack.stickers.length} (Sound: ${soundCount})\nUpdated: ${pack.updatedAt.slice(0, 10)}${webLine}`;
+}
+
+function syncPackRowToDb(me: PackUser, pack: StickerPack, ownerKey: string): void {
+  syncStickerPackToDb({
+    id: pack.remoteId || `${ownerKey}:${pack.id}`,
+    name: pack.name,
+    author: me.displayName || me.phoneNumber || STICKER_WATERMARK,
+    stickerCount: pack.stickers.length,
+  });
+}
+
+function updateStoredPackState(ownerKey: string, packId: string, mutate: (pack: StickerPack) => void): void {
+  const fresh = loadState();
+  const pack = fresh.users[ownerKey]?.packs?.[packId];
+  if (!pack) return;
+  mutate(pack);
+  saveState(fresh);
+}
+
+function backgroundWebsiteMetadataSync(ownerKey: string, me: PackUser, pack: StickerPack): void {
+  if (!isPackWebsiteSyncConfigured()) return;
+  const snapshotOwner = { displayName: me.displayName, phoneNumber: me.phoneNumber, link: me.link };
+  const snapshotPack = { ...pack, stickers: [] };
+  void pushWebsitePackMetadata(snapshotOwner, snapshotPack)
+    .then(({ remoteId }) => {
+      updateStoredPackState(ownerKey, pack.id, (target) => {
+        target.remoteId = remoteId;
+        target.lastSyncedAt = snapshotPack.lastSyncedAt;
+      });
+    })
+    .catch((err) => {
+      logger.warn({ err: err instanceof Error ? err.message : err, packId: pack.id }, 'Background pack metadata sync failed');
+    });
 }
 
 function stickerRef(pack: StickerPack, raw?: string): PackSticker | undefined {
@@ -219,10 +270,11 @@ async function sendPackSticker(ctx: BotContext, pack: StickerPack, sticker: Pack
   });
 }
 
-export const PackSystemCommand = command('pack', ['stickerpack', 'spack'], CommandCategory.PACK_SYSTEM, 'Manage saved sticker & sound sticker packs', 'pack <create|list|info|rename|delete|link|unlink|website|export> ...', async (ctx) => {
+export const PackSystemCommand = command('pack', ['stickerpack', 'spack'], CommandCategory.PACK_SYSTEM, 'Manage saved sticker & sound sticker packs', 'pack <create|list|info|rename|delete|link|unlink|website|sync|export> ...', async (ctx) => {
   const action = ctx.args[0]?.toLowerCase() || 'list';
   const state = loadState();
   const me = user(state, ctx);
+  const ownerKey = userKey(ctx);
 
   if (action === 'create') {
     const { name, category } = parseNameCategory((ctx.rawArgs || ctx.args.join(' ')).replace(/^create\s+/i, ''));
@@ -236,8 +288,11 @@ export const PackSystemCommand = command('pack', ['stickerpack', 'spack'], Comma
       return;
     }
     const now = new Date().toISOString();
-    me.packs[id] = { id, name, category, createdAt: now, updatedAt: now, stickers: [] };
+    const createdPack: StickerPack = { id, name, category, createdAt: now, updatedAt: now, stickers: [] };
+    me.packs[id] = createdPack;
     saveState(state);
+    syncPackRowToDb(me, createdPack, ownerKey);
+    backgroundWebsiteMetadataSync(ownerKey, me, createdPack);
     await ctx.reply(`Created pack: ${name}\nUse .packuse add ${id} while replying to a sticker, sound sticker, image, or video.`);
     return;
   }
@@ -265,6 +320,8 @@ export const PackSystemCommand = command('pack', ['stickerpack', 'spack'], Comma
     pack.category = category || pack.category;
     pack.updatedAt = new Date().toISOString();
     saveState(state);
+    syncPackRowToDb(me, pack, ownerKey);
+    backgroundWebsiteMetadataSync(ownerKey, me, pack);
     await ctx.reply(`Renamed pack: ${pack.name}`);
     return;
   }
@@ -275,9 +332,16 @@ export const PackSystemCommand = command('pack', ['stickerpack', 'spack'], Comma
       await ctx.reply('Usage: .pack delete <pack-id>');
       return;
     }
+    const remoteId = pack.remoteId;
     delete me.packs[pack.id];
     removePackFiles(ctx, pack.id);
     saveState(state);
+    deleteStickerPackFromDb(remoteId || `${ownerKey}:${pack.id}`);
+    if (remoteId && isPackWebsiteSyncConfigured()) {
+      void removeWebsitePack(remoteId).catch((err) => {
+        logger.warn({ err: err instanceof Error ? err.message : err, remoteId }, 'Could not delete remote website pack');
+      });
+    }
     await ctx.reply(`Deleted pack: ${pack.name}`);
     return;
   }
@@ -291,7 +355,16 @@ export const PackSystemCommand = command('pack', ['stickerpack', 'spack'], Comma
     }
     me.link = { type, value, linkedAt: new Date().toISOString() };
     saveState(state);
-    await ctx.reply(`Pack account linked by ${type}.`);
+    let syncedNote = '';
+    if (config.WEBSITE_PACK_API_BASE_URL?.trim()) {
+      try {
+        await registerWebsiteAccountLink(type, value);
+        syncedNote = ' and synced with the pack website';
+      } catch (err) {
+        logger.warn({ err: err instanceof Error ? err.message : err }, 'Website account link sync failed');
+      }
+    }
+    await ctx.reply(`Pack account linked by ${type}${syncedNote}.`);
     return;
   }
 
@@ -308,6 +381,38 @@ export const PackSystemCommand = command('pack', ['stickerpack', 'spack'], Comma
     return;
   }
 
+  if (action === 'sync') {
+    if (!isPackWebsiteSyncConfigured()) {
+      await ctx.reply('WEBSITE_PACK_API_BASE_URL and WEBSITE_PACK_API_TOKEN are not configured.');
+      return;
+    }
+
+    const targets = ctx.args[1] ? [findPack(me, ctx.args[1])].filter((p): p is StickerPack => Boolean(p)) : Object.values(me.packs);
+    if (targets.length === 0) {
+      await ctx.reply(ctx.args[1] ? 'Pack not found.' : 'No packs yet. Use .pack create <name>.');
+      return;
+    }
+
+    const summaryLines: string[] = [];
+    for (const pack of targets) {
+      try {
+        const result = await syncPackWithWebsite(me, pack, packDir(ctx, pack.id));
+        saveState(state);
+        syncPackRowToDb(me, pack, ownerKey);
+        summaryLines.push(
+          `✅ *${pack.name}* (${result.totalStickers} stickers, +${result.uploadedCount} uploaded${result.removedCount ? `, -${result.removedCount} pruned` : ''})\n🔗 ${result.url}`
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        summaryLines.push(`❌ *${pack.name}*: ${msg}`);
+      }
+    }
+
+    recordLogToDb('pack_sync', `Synced ${targets.length} pack(s) to website`, { owner: me.phoneNumber });
+    await ctx.reply(`☁️ *Sticker Pack Website Sync*\n\n${summaryLines.join('\n\n')}`);
+    return;
+  }
+
   if (action === 'export') {
     const pack = findPack(me, ctx.args[1]);
     if (!pack) {
@@ -319,12 +424,14 @@ export const PackSystemCommand = command('pack', ['stickerpack', 'spack'], Comma
       document: payload,
       mimetype: 'application/json',
       fileName: `${pack.id}-manifest.json`,
-      caption: 'Pack manifest exported. Sticker media stays on this bot until website sync exists.',
+      caption: pack.remoteId
+        ? `Pack manifest exported.\nWebsite link: ${buildPublicPackUrl(pack.remoteId)}`
+        : 'Pack manifest exported. Use .pack sync to upload stickers to the website.',
     }, { quoted: ctx.message });
     return;
   }
 
-  await ctx.reply('Usage: .pack <create|list|info|rename|delete|link|unlink|website|export> ...');
+  await ctx.reply('Usage: .pack <create|list|info|rename|delete|link|unlink|website|sync|export> ...');
 });
 
 export const PackUsageCommand = command('packuse', ['usepack', 'pstick', 'packsticker'], CommandCategory.PACK_USAGE, 'Add, send, and search saved stickers and sound stickers', 'packuse <add|send|sendall|random|remove|search|categories|category> ...', async (ctx) => {
@@ -389,6 +496,34 @@ export const PackUsageCommand = command('packuse', ['usepack', 'pstick', 'packst
     pack.stickers.push(item);
     pack.updatedAt = new Date().toISOString();
     saveState(state);
+    const ownerKey = userKey(ctx);
+    syncPackRowToDb(me, pack, ownerKey);
+    if (isPackWebsiteSyncConfigured()) {
+      const ownerSnapshot = { displayName: me.displayName, phoneNumber: me.phoneNumber, link: me.link };
+      const packSnapshot = { ...pack, stickers: [...pack.stickers] };
+      const itemSnapshot = { ...item };
+      void (async () => {
+        const remoteId = pack.remoteId || resolveRemotePackId(packSnapshot, me.phoneNumber);
+        if (!pack.remoteId) {
+          const meta = await pushWebsitePackMetadata(ownerSnapshot, packSnapshot);
+          updateStoredPackState(ownerKey, pack.id, (target) => {
+            target.remoteId = meta.remoteId;
+            target.lastSyncedAt = packSnapshot.lastSyncedAt;
+          });
+        }
+        const fileUrl = await pushWebsiteSticker(packSnapshot.remoteId || remoteId, itemSnapshot, prepared.webpBuffer);
+        updateStoredPackState(ownerKey, pack.id, (target) => {
+          target.lastSyncedAt = new Date().toISOString();
+          const targetItem = target.stickers.find((s) => s.id === itemSnapshot.id);
+          if (targetItem) {
+            targetItem.remoteSynced = true;
+            if (fileUrl) targetItem.remoteFileUrl = fileUrl;
+          }
+        });
+      })().catch((err) => {
+        logger.warn({ err: err instanceof Error ? err.message : err, packId: pack.id, stickerId: item.id }, 'Background sticker website upload failed');
+      });
+    }
     await ctx.reply(`Added ${audioFileName ? 'sound sticker' : 'sticker'} #${pack.stickers.length} to ${pack.name}.`);
     return;
   }
@@ -436,6 +571,12 @@ export const PackUsageCommand = command('packuse', ['usepack', 'pstick', 'packst
     pack.stickers = pack.stickers.filter((item) => item.id !== sticker.id);
     pack.updatedAt = new Date().toISOString();
     saveState(state);
+    syncPackRowToDb(me, pack, userKey(ctx));
+    if (pack.remoteId && isPackWebsiteSyncConfigured()) {
+      void removeWebsiteSticker(pack.remoteId, sticker.id).catch((err) => {
+        logger.warn({ err: err instanceof Error ? err.message : err, packId: pack.id, stickerId: sticker.id }, 'Could not remove sticker from website');
+      });
+    }
     await ctx.reply(`Removed sticker from ${pack.name}.`);
     return;
   }

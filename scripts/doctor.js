@@ -223,14 +223,14 @@ async function checkDatabase(root) {
         category: 'Database',
         name: 'PostgreSQL / Prisma',
         status: 'warn',
-        detail: `Connected to ${target}, but 0 public tables found (run "npx prisma migrate deploy"). Note: active bot commands still use SESSION_PATH JSON files.`,
+        detail: `Connected to ${target}, but 0 public tables found (run "npx prisma migrate deploy"). Falling back to local JSON until tables exist.`,
       };
     }
     return {
       category: 'Database',
       name: 'PostgreSQL / Prisma',
       status: 'ok',
-      detail: `Connected to ${target} (${tableNames.length} public tables${prismaClientExists ? ', Prisma client ready' : ', Prisma client not generated yet'}). Note: active commands currently use JSON files.`,
+      detail: `Connected to ${target} (${tableNames.length} public tables${prismaClientExists ? ', Prisma client & persistence ready' : ', Prisma client not generated yet'}).`,
     };
   } catch (err) {
     return {
@@ -432,7 +432,7 @@ async function checkIntegrations() {
   const packApi = process.env.WEBSITE_PACK_API_BASE_URL?.trim();
   const packPublic = process.env.PUBLIC_PACK_WEBSITE_URL?.trim();
   if (packApi || packPublic) {
-    const targetUrl = packApi || packPublic;
+    const targetUrl = packApi ? `${packApi.replace(/\/+$/, '')}/packs` : packPublic;
     checks.push(checkHttpReachable('Integrations', 'Pack Website', targetUrl));
   }
 
