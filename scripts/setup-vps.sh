@@ -467,7 +467,14 @@ ffmpeg_has_required_codecs() {
   command -v ffprobe >/dev/null 2>&1 || return 1
   local encoders
   encoders="$(ffmpeg -hide_banner -encoders 2>/dev/null || true)"
-  grep -q 'libwebp' <<<"$encoders" && grep -q 'libopus' <<<"$encoders"
+  [[ "$encoders" == *libwebp* && "$encoders" == *libopus* ]]
+}
+
+first_line() {
+  local out
+  out="$("$@" 2>/dev/null || true)"
+  out="${out%%$'\n'*}"
+  printf '%s' "${out%%$'\r'*}"
 }
 
 install_ffmpeg() {
@@ -484,7 +491,7 @@ install_ffmpeg() {
   fi
 
   if ffmpeg_has_required_codecs; then
-    log "ffmpeg & ffprobe ready (libwebp + libopus verified): $(ffmpeg -version | head -n 1)"
+    log "ffmpeg & ffprobe ready (libwebp + libopus verified): $(first_line ffmpeg -version)"
   else
     warn "System ffmpeg/ffprobe missing or lacks libwebp/libopus; installing static ffmpeg/ffprobe via scripts/media-binaries.js..."
     if [[ -f "${REPO_DIR}/scripts/media-binaries.js" ]] && command -v node >/dev/null 2>&1; then
@@ -497,7 +504,10 @@ install_ffmpeg() {
 
 is_musl_libc() {
   [[ "$OS_ID" == "alpine" ]] && return 0
-  ldd --version 2>&1 | grep -qi musl
+  case "$(ldd --version 2>&1 || true)" in
+    *musl*|*MUSL*) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 install_ytdlp() {
@@ -578,10 +588,15 @@ install_redis() {
   esac
 
   if [[ "$DRY_RUN" -eq 0 ]] && command -v redis-cli >/dev/null 2>&1; then
+    if ! redis-cli ping >/dev/null 2>&1 && command -v redis-server >/dev/null 2>&1; then
+      log "No active init service for Redis; starting redis-server in background daemon mode..."
+      run_root redis-server --daemonize yes --bind 127.0.0.1 || true
+      sleep 1
+    fi
     if redis-cli ping >/dev/null 2>&1; then
       log "Redis responding on localhost:6379 (PONG)."
     else
-      warn "Redis installed, but redis-cli ping failed (check systemd/socket status)."
+      warn "Redis installed, but redis-cli ping failed (start manually with: redis-server --daemonize yes)."
     fi
   fi
 }
@@ -822,6 +837,12 @@ bootstrap_project() {
 }
 
 print_summary() {
+  local ffmpeg_summary="pending/local"
+  if command -v ffmpeg >/dev/null 2>&1; then
+    ffmpeg_summary="$(first_line ffmpeg -version)"
+    [[ -n "$ffmpeg_summary" ]] || ffmpeg_summary="installed"
+  fi
+
   local redis_summary="skipped"
   if [[ "$WITH_REDIS" -eq 1 ]]; then
     if command -v redis-cli >/dev/null 2>&1; then
@@ -840,7 +861,7 @@ print_summary() {
 --------------------------------------------------------------------
  Repo directory : ${REPO_DIR}
  Node.js        : $(command -v node >/dev/null 2>&1 && node -v || echo "pending (dry-run)")
- ffmpeg         : $(command -v ffmpeg >/dev/null 2>&1 && ffmpeg -version | head -n 1 || echo "pending/local")
+ ffmpeg         : ${ffmpeg_summary}
  yt-dlp         : $(command -v yt-dlp >/dev/null 2>&1 && yt-dlp --version || echo "pending")
  Redis          : ${redis_summary}
 
