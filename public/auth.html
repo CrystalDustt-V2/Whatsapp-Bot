@@ -1601,6 +1601,10 @@
             </div>
           </div>
           <div class="card-subtitle">Browse, download, or restore view-once items and deleted messages</div>
+          <div id="vault-storage-banner" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin:12px 0 16px;padding:12px 14px;background:var(--card-surface);border:1px solid var(--border);border-radius:10px;font-size:12.5px;">
+            <div id="vault-storage-info" style="color:var(--text-muted);">Checking recovery storage status...</div>
+            <div id="vault-storage-actions" style="display:flex;gap:8px;align-items:center;"></div>
+          </div>
           <div id="vault-items-container" class="vault-grid">
             <div style="grid-column:1/-1;text-align:center;padding:40px;color:var(--text-dim);">
               Loading vault records...
@@ -5724,6 +5728,7 @@
     }
 
     async function fetchVaultData() {
+      fetchVaultStorageStatus();
       try {
         const [voRes, delRes] = await Promise.all([
           fetch('/api/vault/viewonce'),
@@ -5742,6 +5747,67 @@
       } catch (err) {
         console.error('Fetch vault error:', err);
       }
+    }
+
+    async function fetchVaultStorageStatus(live = true) {
+      const infoEl = document.getElementById('vault-storage-info');
+      const actionsEl = document.getElementById('vault-storage-actions');
+      if (!infoEl || !actionsEl) return;
+      try {
+        const res = await fetch(`/api/storage/gdrive/status?live=${live ? '1' : '0'}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        const mode = (data.storageMode || 'local').toUpperCase();
+        if (data.storageMode === 'gdrive') {
+          if (data.error) {
+            infoEl.innerHTML = `<strong style="color:#f59e0b;">Google Drive (${mode})</strong>: ${escapeHtml(data.error)}`;
+          } else if (data.configured) {
+            const gb = (b) => Number.isFinite(Number(b)) ? `${(Number(b) / (1024 ** 3)).toFixed(2)} GB` : '?';
+            const quotaText = data.quotaLimitBytes ? ` &middot; ${gb(data.quotaUsedBytes)} / ${gb(data.quotaLimitBytes)} used` : '';
+            const who = data.email ? ` (${escapeHtml(data.email)})` : '';
+            infoEl.innerHTML = `<strong style="color:#10b981;">Google Drive Connected${who}</strong> &middot; Folder: <code>${escapeHtml(data.folderId || data.folderPath)}</code>${quotaText}`;
+          } else {
+            infoEl.innerHTML = `<strong style="color:#f59e0b;">Google Drive Selected</strong> &middot; Set <code>GOOGLE_DRIVE_CLIENT_ID</code> &amp; <code>GOOGLE_DRIVE_CLIENT_SECRET</code>, add Redirect URI <code>${escapeHtml(data.redirectUri || '')}</code>, then connect.`;
+          }
+          actionsEl.innerHTML = data.hasClientConfig
+            ? `<button class="btn btn-emerald" style="padding:6px 12px;font-size:12px;" onclick="connectGoogleDrive()">${data.hasRefreshToken ? 'Reconnect Google Drive' : 'Connect Google Drive'}</button>`
+            : '';
+        } else if (data.storageMode === 'mega') {
+          infoEl.innerHTML = `<strong style="color:#38bdf8;">Recovery Storage: MEGA Cloud</strong>`;
+          actionsEl.innerHTML = '';
+        } else {
+          infoEl.innerHTML = `<strong>Recovery Storage: Local Disk</strong> (Set <code>DELETED_MESSAGE_MEDIA_STORAGE=gdrive</code> to use Google Drive)`;
+          actionsEl.innerHTML = data.hasClientConfig
+            ? `<button class="btn btn-secondary" style="padding:6px 12px;font-size:12px;" onclick="connectGoogleDrive()">Connect Google Drive</button>`
+            : '';
+        }
+      } catch {
+        // Ignore transient status fetch issues
+      }
+    }
+
+    async function connectGoogleDrive() {
+      try {
+        const res = await fetch('/api/storage/gdrive/auth-url');
+        const data = await res.json();
+        if (!res.ok || !data.authUrl) {
+          alert(data.error || 'Could not generate Google Drive authorization URL.');
+          return;
+        }
+        window.open(data.authUrl, '_blank', 'width=560,height=700');
+      } catch (err) {
+        alert(`Google Drive OAuth error: ${err.message}`);
+      }
+    }
+
+    window.addEventListener('message', (event) => {
+      if (event?.data?.type === 'gdrive-oauth-complete' && event.data.ok) {
+        fetchVaultStorageStatus(true);
+      }
+    });
+
+    if (window.location.hash === '#vault') {
+      setTimeout(() => switchTab('vault'), 100);
     }
 
     function renderVaultGrid() {

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import config from '../config';
 import { checkDatabaseHealth, type DatabaseHealth } from '../database';
+import { getGoogleDriveHealth } from './gdrive-storage';
 import { isPackWebsiteSyncConfigured } from './pack-website-sync';
 
 const execFileAsync = promisify(execFile);
@@ -146,15 +147,66 @@ async function checkPackWebsiteHealth(): Promise<HealthItem> {
   };
 }
 
+async function checkRecoveryStorageHealth(): Promise<HealthItem> {
+  if (!config.DELETED_MESSAGE_RECOVERY_ENABLED) {
+    return { label: '🗑️ Recovery Storage', ok: true, level: 'info', detail: 'Disabled' };
+  }
+
+  if (config.DELETED_MESSAGE_MEDIA_STORAGE === 'gdrive') {
+    const health = await getGoogleDriveHealth(true);
+    if (!health.configured) {
+      return {
+        label: '🗑️ Recovery Storage',
+        ok: false,
+        level: 'fail',
+        detail: health.hasClientConfig
+          ? 'Google Drive refresh token missing (connect in Dashboard Vault or run npm run gdrive:auth)'
+          : 'Google Drive credentials incomplete',
+      };
+    }
+    if (health.error) {
+      return {
+        label: '🗑️ Recovery Storage',
+        ok: false,
+        level: 'fail',
+        detail: health.error,
+      };
+    }
+    const formatGb = (b?: number) => (Number.isFinite(Number(b)) ? `${(Number(b) / 1024 ** 3).toFixed(1)} GB` : '?');
+    const quota = health.quotaLimitBytes
+      ? `, ${formatGb(health.quotaUsedBytes)} / ${formatGb(health.quotaLimitBytes)}`
+      : '';
+    const who = health.email ? `${health.email}${quota}` : `folder ${health.folderId || health.folderPath}`;
+    return {
+      label: '🗑️ Recovery Storage',
+      ok: true,
+      level: 'ok',
+      detail: `${config.GOOGLE_DRIVE_LOCAL_CACHE ? 'Local + ' : ''}Google Drive (${who})`,
+    };
+  }
+
+  const megaConfigured = config.DELETED_MESSAGE_MEDIA_STORAGE === 'mega';
+  const megaCredsOk = Boolean(config.MEGA_EMAIL?.trim() && config.MEGA_PASSWORD?.trim());
+  return {
+    label: '🗑️ Recovery Storage',
+    ok: !megaConfigured || megaCredsOk,
+    level: megaConfigured ? (megaCredsOk ? 'ok' : 'fail') : 'ok',
+    detail: megaConfigured
+      ? (megaCredsOk ? 'Local + MEGA configured' : 'MEGA credentials incomplete')
+      : 'Local disk cache',
+  };
+}
+
 export async function collectRuntimeHealth(): Promise<RuntimeHealthReport> {
   const startedAt = Date.now();
-  const [database, ffmpeg, ffprobe, ytdlp, aiItem, packItem, redisOk] = await Promise.all([
+  const [database, ffmpeg, ffprobe, ytdlp, aiItem, packItem, storageItem, redisOk] = await Promise.all([
     checkDatabaseHealth(),
     probeCommand('ffmpeg', ['-version'], process.env.FFMPEG_PATH),
     probeCommand('ffprobe', ['-version'], process.env.FFPROBE_PATH),
     probeCommand('yt-dlp', ['--version'], process.env.YT_DLP_PATH),
     checkAiHealth(),
     checkPackWebsiteHealth(),
+    checkRecoveryStorageHealth(),
     probeTcpPort(config.REDIS_HOST || 'localhost', config.REDIS_PORT || 6379),
   ]);
 
@@ -182,23 +234,6 @@ export async function collectRuntimeHealth(): Promise<RuntimeHealthReport> {
     detail: mediaReady
       ? `ffmpeg + ffprobe + yt-dlp ready${activeFallbacks.length > 0 ? ` (+${activeFallbacks.join('/')})` : ''}`
       : `Missing: ${missingMedia.join(', ')}`,
-  };
-
-  const megaConfigured = config.DELETED_MESSAGE_MEDIA_STORAGE === 'mega';
-  const megaCredsOk = Boolean(config.MEGA_EMAIL?.trim() && config.MEGA_PASSWORD?.trim());
-  const storageItem: HealthItem = {
-    label: '🗑️ Recovery Storage',
-    ok: !megaConfigured || megaCredsOk,
-    level: !config.DELETED_MESSAGE_RECOVERY_ENABLED
-      ? 'info'
-      : megaConfigured
-        ? (megaCredsOk ? 'ok' : 'fail')
-        : 'ok',
-    detail: !config.DELETED_MESSAGE_RECOVERY_ENABLED
-      ? 'Disabled'
-      : megaConfigured
-        ? (megaCredsOk ? 'Local + MEGA configured' : 'MEGA credentials incomplete')
-        : 'Local disk cache',
   };
 
   const redisItem: HealthItem = {

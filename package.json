@@ -11,6 +11,8 @@
     "start:lunafy": "node start.js",
     "doctor": "node scripts/doctor.js",
     "binaries:install": "node scripts/media-binaries.js",
+    "gdrive:auth": "node scripts/gdrive-auth.js",
+    "vps:setup": "bash scripts/setup-vps.sh",
     "lint": "eslint src --ext .ts",
     "format": "prettier --write \"src/**/*.ts\""
   },

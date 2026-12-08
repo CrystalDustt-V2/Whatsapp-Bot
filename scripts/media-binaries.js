@@ -262,7 +262,8 @@ function exportResolvedEnv(root, name, resolvedPath) {
   prependPathDir(path.join(root, '.local', 'bin'));
 }
 
-async function ensureMediaBinaries({ root = path.resolve(__dirname, '..'), autoInstall = false, quiet = false } = {}) {
+async function ensureMediaBinaries({ root = path.resolve(__dirname, '..'), autoInstall = false, quiet = false, forceNames = [] } = {}) {
+  const forceSet = new Set(Array.isArray(forceNames) ? forceNames : []);
   const log = quiet ? () => {} : (...args) => console.log(...args);
   const warn = quiet ? () => {} : (...args) => console.warn(...args);
   const target = getPlatformTarget();
@@ -273,7 +274,7 @@ async function ensureMediaBinaries({ root = path.resolve(__dirname, '..'), autoI
   const results = {};
 
   for (const name of Object.keys(BINARIES)) {
-    const found = findWorkingBinary(root, name);
+    const found = forceSet.has(name) ? { ok: false } : findWorkingBinary(root, name);
     if (found.ok) {
       exportResolvedEnv(root, name, found.path);
       results[name] = { status: 'present', path: found.path, versionLine: found.versionLine };
@@ -346,7 +347,8 @@ if (require.main === module) {
   const { loadDotEnv } = require('./env-loader');
   const root = path.resolve(__dirname, '..');
   loadDotEnv(root);
-  ensureMediaBinaries({ root, autoInstall: true })
+  const forceNames = process.argv.includes('--force-ffmpeg') ? ['ffmpeg', 'ffprobe'] : [];
+  ensureMediaBinaries({ root, autoInstall: true, forceNames })
     .then((res) => {
       const failed = Object.entries(res).filter(([, info]) => info.status === 'failed' || info.status === 'unsupported');
       if (failed.length > 0 && process.argv.includes('--strict')) {

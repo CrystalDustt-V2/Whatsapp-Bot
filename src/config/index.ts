@@ -69,7 +69,14 @@ const ConfigSchema = z.object({
   DELETED_MESSAGE_MEDIA_ENABLED: z.string().transform((value) => value !== 'false').default('true'),
   DELETED_MESSAGE_MEDIA_DIR: z.string().optional(),
   DELETED_MESSAGE_MEDIA_MAX_MB: z.string().transform(Number).default('25'),
-  DELETED_MESSAGE_MEDIA_STORAGE: z.string().transform((value) => value === 'mega' ? 'mega' as const : 'local' as const).default('local'),
+  DELETED_MESSAGE_MEDIA_STORAGE: z.string().transform((value) => {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'mega') return 'mega' as const;
+    if (['gdrive', 'google-drive', 'google_drive', 'google', 'drive'].includes(normalized)) {
+      return 'gdrive' as const;
+    }
+    return 'local' as const;
+  }).default('local'),
   DELETED_MESSAGE_MEDIA_MAX_TOTAL_MB: z.string().transform((value) => Number(value || '1024')).default('1024'),
   VIEW_ONCE_SAVER_ENABLED: z.string().transform((value) => value !== 'false').default('true'),
   VIEW_ONCE_AUTO_FORWARD: z.string().transform((value) => value === 'true').default('false'),
@@ -86,6 +93,16 @@ const ConfigSchema = z.object({
   MEGA_PASSWORD: z.string().optional(),
   MEGA_FOLDER_PATH: z.string().optional(),
   MEGA_2FA_CODE: z.string().optional(),
+  GOOGLE_DRIVE_CLIENT_ID: z.string().optional(),
+  GOOGLE_DRIVE_CLIENT_SECRET: z.string().optional(),
+  GOOGLE_DRIVE_REFRESH_TOKEN: z.string().optional(),
+  GOOGLE_DRIVE_REDIRECT_URI: z.string().optional(),
+  GOOGLE_DRIVE_FOLDER_ID: z.string().optional(),
+  GOOGLE_DRIVE_FOLDER_PATH: z.string().default('whatsapp-halfbot/deleted-media'),
+  GOOGLE_DRIVE_SCOPE: z.string().default('https://www.googleapis.com/auth/drive.file'),
+  GOOGLE_DRIVE_DELETE_ON_PRUNE: z.string().transform((value) => value !== 'false').default('true'),
+  GOOGLE_DRIVE_LOCAL_CACHE: z.string().transform((value) => value !== 'false').default('true'),
+  GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON: z.string().optional(),
   AI_ENABLE_TOOLS: z.string().transform((value) => value !== 'false').default('true'),
   AI_DEBUG: z.string().transform((value) => value === 'true').default('false'),
   IGNORE_NEWSLETTER_MESSAGES: z.string().transform((value) => value === 'true').default('false'),

@@ -4,8 +4,11 @@ import * as path from 'path';
 import config from '../config';
 import logger from '../core/logger';
 import type { SenderIdentity } from '../types';
+import { deleteGDriveFile, downloadGDriveFile, findGDriveFileByNamePattern, uploadGDriveFile } from './gdrive-storage';
 import { deleteMegaFile, downloadMegaFile, findMegaFileByNamePattern, uploadMegaFile } from './mega-storage';
 import { extractStickerAndAudio } from './sound-sticker-proto';
+
+export type MediaStorageBackend = 'local' | 'mega' | 'gdrive';
 
 type RecoverableMessage = {
   chatJid: string;
@@ -26,9 +29,10 @@ export type RecoverableAudioSidecar = {
   mimetype: string;
   extension: string;
   fileName: string;
-  storage?: 'local' | 'mega';
+  storage?: MediaStorageBackend;
   path?: string;
   megaNodeId?: string;
+  gdriveFileId?: string;
   size: number;
   seconds?: number;
 };
@@ -38,9 +42,10 @@ type RecoverableMediaRecord = {
   mimetype: string;
   extension: string;
   fileName: string;
-  storage?: 'local' | 'mega';
+  storage?: MediaStorageBackend;
   path?: string;
   megaNodeId?: string;
+  gdriveFileId?: string;
   size: number;
   ptt?: boolean;
   viewOnce?: boolean;
@@ -106,12 +111,14 @@ function emptyState(): RecoveryState {
   return { messages: [], deleted: [], viewOnce: [] };
 }
 
-function mediaStorage(media: RecoverableMediaRecord): 'local' | 'mega' {
+function mediaStorage(media: RecoverableMediaRecord): MediaStorageBackend {
   return media.storage || 'local';
 }
 
 function mediaKey(media: RecoverableMediaRecord): string | null {
-  if (mediaStorage(media) === 'mega' && media.megaNodeId) return `mega:${media.megaNodeId}`;
+  const storage = mediaStorage(media);
+  if (storage === 'gdrive' && media.gdriveFileId) return `gdrive:${media.gdriveFileId}`;
+  if (storage === 'mega' && media.megaNodeId) return `mega:${media.megaNodeId}`;
   if (media.path) return `local:${path.resolve(media.path)}`;
   return null;
 }
@@ -171,9 +178,13 @@ function sortedMediaRecords(state: RecoveryState): RecoverableMediaRecord[] {
 }
 
 async function deleteStoredMedia(media: RecoverableMediaRecord): Promise<void> {
-  if (mediaStorage(media) === 'mega') {
+  const storage = mediaStorage(media);
+  if (storage === 'gdrive') {
+    if (media.gdriveFileId && config.GOOGLE_DRIVE_DELETE_ON_PRUNE) {
+      await deleteGDriveFile(media.gdriveFileId);
+    }
+  } else if (storage === 'mega') {
     if (media.megaNodeId) await deleteMegaFile(media.megaNodeId);
-    return;
   }
 
   if (!media.path) return;
@@ -387,19 +398,38 @@ function safeFilePart(value: string): string {
 }
 
 async function storeMediaBuffer(
-  base: Omit<RecoverableMediaRecord, 'path' | 'megaNodeId' | 'storage'>,
+  base: Omit<RecoverableMediaRecord, 'path' | 'megaNodeId' | 'gdriveFileId' | 'storage'>,
   buffer: Buffer
 ): Promise<RecoverableMediaRecord> {
-  // Always persist file directly to local deleted-media folder
   const filePath = path.join(mediaDir, base.fileName);
-  fs.mkdirSync(mediaDir, { recursive: true });
-  fs.writeFileSync(filePath, buffer);
+  const configuredStorage = config.DELETED_MESSAGE_MEDIA_STORAGE;
+  const keepLocalCopy = configuredStorage !== 'gdrive' || config.GOOGLE_DRIVE_LOCAL_CACHE;
+
+  let localPath: string | undefined;
+  if (keepLocalCopy) {
+    fs.mkdirSync(mediaDir, { recursive: true });
+    fs.writeFileSync(filePath, buffer);
+    localPath = filePath;
+  }
 
   let megaNodeId: string | undefined;
-  let storageType: 'local' | 'mega' = 'local';
+  let gdriveFileId: string | undefined;
+  let storageType: MediaStorageBackend = 'local';
 
-  // If MEGA storage configured, also upload to MEGA as cloud backup
-  if (config.DELETED_MESSAGE_MEDIA_STORAGE === 'mega') {
+  if (configuredStorage === 'gdrive') {
+    try {
+      const uploaded = await uploadGDriveFile(base.fileName, buffer, base.mimetype);
+      gdriveFileId = uploaded.id;
+      storageType = 'gdrive';
+    } catch (err) {
+      logger.warn({ err, fileName: base.fileName }, 'Could not upload deleted-message media to Google Drive; preserving local copy in deleted-media');
+      if (!localPath) {
+        fs.mkdirSync(mediaDir, { recursive: true });
+        fs.writeFileSync(filePath, buffer);
+        localPath = filePath;
+      }
+    }
+  } else if (configuredStorage === 'mega') {
     try {
       const uploaded = await uploadMegaFile(base.fileName, buffer);
       megaNodeId = uploaded.id;
@@ -413,7 +443,8 @@ async function storeMediaBuffer(
     ...base,
     storage: storageType,
     megaNodeId,
-    path: filePath,
+    gdriveFileId,
+    path: localPath,
     size: buffer.length,
   };
 }
@@ -517,6 +548,7 @@ async function storeSidecarAudio(
       storage: saved.storage,
       path: saved.path,
       megaNodeId: saved.megaNodeId,
+      gdriveFileId: saved.gdriveFileId,
       size: saved.size,
       seconds: Number(audioMedia.seconds) || undefined,
     };
@@ -890,7 +922,46 @@ export function recordDeletedMessageFromUpdate(
   return recordDeletedMessageByKey(update.key, deletedBy, timestampSeconds);
 }
 
-async function readStoredMediaFile(media?: Pick<RecoverableMediaRecord, 'path' | 'fileName' | 'megaNodeId'> | null): Promise<Buffer | null> {
+function inferMediaMetaFromFileName(fileName: string): {
+  kind: 'audio' | 'video' | 'image' | 'sticker';
+  mimetype: string;
+  extension: string;
+} {
+  const ext = path.extname(fileName).slice(1).toLowerCase();
+  const kind: 'audio' | 'video' | 'image' | 'sticker' =
+    ext === 'webp'
+      ? 'sticker'
+      : ['jpg', 'jpeg', 'png'].includes(ext)
+      ? 'image'
+      : ['mp3', 'ogg', 'opus', 'm4a', 'aac', 'wav'].includes(ext)
+      ? 'audio'
+      : 'video';
+  const mimetype =
+    kind === 'sticker'
+      ? 'image/webp'
+      : kind === 'image'
+      ? `image/${ext === 'jpg' ? 'jpeg' : ext}`
+      : kind === 'audio'
+      ? `audio/${ext}`
+      : 'video/mp4';
+  return { kind, mimetype, extension: ext };
+}
+
+function cacheDownloadedCloudMedia(fileName: string | undefined, buffer: Buffer): string | undefined {
+  if (!fileName || !config.GOOGLE_DRIVE_LOCAL_CACHE) return undefined;
+  try {
+    const directPath = path.join(mediaDir, fileName);
+    fs.mkdirSync(mediaDir, { recursive: true });
+    fs.writeFileSync(directPath, buffer);
+    return directPath;
+  } catch {
+    return undefined;
+  }
+}
+
+async function readStoredMediaFile(
+  media?: Pick<RecoverableMediaRecord, 'path' | 'fileName' | 'megaNodeId' | 'gdriveFileId'> | null
+): Promise<Buffer | null> {
   if (!media) return null;
 
   // 1. Check direct local file path first
@@ -923,7 +994,18 @@ async function readStoredMediaFile(media?: Pick<RecoverableMediaRecord, 'path' |
     }
   }
 
-  // 3. Fallback to MEGA cloud download if file has megaNodeId
+  // 3. Fallback to Google Drive cloud download if file has gdriveFileId
+  if (media.gdriveFileId) {
+    try {
+      const buffer = await downloadGDriveFile(media.gdriveFileId);
+      cacheDownloadedCloudMedia(media.fileName, buffer);
+      return buffer;
+    } catch (err) {
+      logger.warn({ err, gdriveFileId: media.gdriveFileId }, 'Failed to download media from Google Drive');
+    }
+  }
+
+  // 4. Fallback to MEGA cloud download if file has megaNodeId
   if (media.megaNodeId) {
     try {
       const buffer = await downloadMegaFile(media.megaNodeId);
@@ -988,26 +1070,11 @@ export async function readDeletedMessageMedia(record: {
         if (match) {
           const directPath = path.join(mediaDir, match);
           const buf = fs.readFileSync(directPath);
-          const ext = path.extname(match).slice(1).toLowerCase();
-          const kind: 'audio' | 'video' | 'image' | 'sticker' = ext === 'webp'
-            ? 'sticker'
-            : ['jpg', 'jpeg', 'png'].includes(ext)
-            ? 'image'
-            : ['mp3', 'ogg', 'opus', 'm4a', 'aac', 'wav'].includes(ext)
-            ? 'audio'
-            : 'video';
-          const mimetype =
-            kind === 'sticker'
-              ? 'image/webp'
-              : kind === 'image'
-              ? `image/${ext === 'jpg' ? 'jpeg' : ext}`
-              : kind === 'audio'
-              ? `audio/${ext}`
-              : 'video/mp4';
+          const { kind, mimetype, extension } = inferMediaMetaFromFileName(match);
           record.media = {
             kind,
             mimetype,
-            extension: ext,
+            extension,
             fileName: match,
             path: directPath,
             size: buf.length,
@@ -1019,30 +1086,39 @@ export async function readDeletedMessageMedia(record: {
       logger.warn({ err, messageId: record.messageId }, 'Error scanning local mediaDir for messageId');
     }
 
-    // 4c. Check MEGA cloud storage by searching for cleanId or baseId pattern
-    if (config.DELETED_MESSAGE_MEDIA_STORAGE === 'mega') {
+    // 4c. Check Google Drive or MEGA cloud storage by searching for cleanId or baseId pattern
+    if (config.DELETED_MESSAGE_MEDIA_STORAGE === 'gdrive') {
+      try {
+        const driveMatch =
+          (await findGDriveFileByNamePattern(cleanId)) ||
+          (baseId ? await findGDriveFileByNamePattern(baseId) : null);
+        if (driveMatch) {
+          const buf = await downloadGDriveFile(driveMatch.fileId);
+          const { kind, mimetype, extension } = inferMediaMetaFromFileName(driveMatch.name);
+          const localPath = cacheDownloadedCloudMedia(driveMatch.name, buf);
+          record.media = {
+            kind,
+            mimetype,
+            extension,
+            fileName: driveMatch.name,
+            path: localPath,
+            gdriveFileId: driveMatch.fileId,
+            storage: 'gdrive',
+            size: buf.length,
+          };
+          return buf;
+        }
+      } catch (err) {
+        logger.warn({ err, messageId: record.messageId }, 'Error searching Google Drive cloud storage for messageId');
+      }
+    } else if (config.DELETED_MESSAGE_MEDIA_STORAGE === 'mega') {
       try {
         const megaMatch =
           (await findMegaFileByNamePattern(cleanId)) ||
           (baseId ? await findMegaFileByNamePattern(baseId) : null);
         if (megaMatch) {
           const buf = await downloadMegaFile(megaMatch.nodeId);
-          const ext = path.extname(megaMatch.name).slice(1).toLowerCase();
-          const kind: 'audio' | 'video' | 'image' | 'sticker' = ext === 'webp'
-            ? 'sticker'
-            : ['jpg', 'jpeg', 'png'].includes(ext)
-            ? 'image'
-            : ['mp3', 'ogg', 'opus', 'm4a', 'aac', 'wav'].includes(ext)
-            ? 'audio'
-            : 'video';
-          const mimetype =
-            kind === 'sticker'
-              ? 'image/webp'
-              : kind === 'image'
-              ? `image/${ext === 'jpg' ? 'jpeg' : ext}`
-              : kind === 'audio'
-              ? `audio/${ext}`
-              : 'video/mp4';
+          const { kind, mimetype, extension } = inferMediaMetaFromFileName(megaMatch.name);
           const localPath = path.join(mediaDir, megaMatch.name);
           fs.mkdirSync(mediaDir, { recursive: true });
           fs.writeFileSync(localPath, buf);
@@ -1050,7 +1126,7 @@ export async function readDeletedMessageMedia(record: {
           record.media = {
             kind,
             mimetype,
-            extension: ext,
+            extension,
             fileName: megaMatch.name,
             path: localPath,
             megaNodeId: megaMatch.nodeId,

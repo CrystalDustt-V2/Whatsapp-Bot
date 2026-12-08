@@ -37,6 +37,12 @@ import { messageInfo, mergeMessageInfo, receiptInfo, whatsappTimestamp, type Das
 import { DashboardState } from '../services/dashboard-state';
 import { OutboundQueue, UnrecoverableError, type OutboundMessage } from './outbound-queue';
 import type { ConnectionManager } from './connection-manager';
+import {
+  clearStoredOAuthState,
+  exchangeGoogleDriveCode,
+  getGoogleDriveAuthUrl,
+  getGoogleDriveHealth,
+} from '../services/gdrive-storage';
 
 interface ApiServerOptions {
   port?: number;
@@ -137,6 +143,7 @@ export class ApiServer {
   private connectionManager: ConnectionManager | null = null;
   private contactsSyncTimer: NodeJS.Timeout | null = null;
   private pendingContactsSyncCount = 0;
+  private gdriveOAuthStates = new Map<string, { redirectUri: string; expiresAt: number }>();
 
   constructor(options: ApiServerOptions = {}) {
     this.port = options.port || 3001;
@@ -828,6 +835,42 @@ export class ApiServer {
     const left = Buffer.from(value);
     const right = Buffer.from(token);
     return left.length === right.length && crypto.timingSafeEqual(left, right);
+  }
+
+  private resolveGDriveRedirectUri(req: express.Request): string {
+    if (config.GOOGLE_DRIVE_REDIRECT_URI?.trim()) {
+      return config.GOOGLE_DRIVE_REDIRECT_URI.trim();
+    }
+    const forwardedProto = String(req.header('x-forwarded-proto') || '').split(',')[0].trim();
+    const host = String(req.header('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
+    if (host) {
+      const proto = forwardedProto || (host.includes('localhost') || host.startsWith('127.0.0.1') ? req.protocol || 'http' : 'https');
+      return `${proto}://${host}/api/storage/gdrive/callback`;
+    }
+    if (config.DASHBOARD_URL?.trim()) {
+      return `${config.DASHBOARD_URL.trim().replace(/\/+$/, '')}/api/storage/gdrive/callback`;
+    }
+    return `http://localhost:${this.port}/api/storage/gdrive/callback`;
+  }
+
+  private renderOAuthResultHtml(title: string, message: string, ok: boolean): string {
+    const esc = (s: string) =>
+      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const accent = ok ? '#10b981' : '#ef4444';
+    return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>${esc(title)}</title></head>
+<body style="font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;">
+  <div style="max-width:460px;width:100%;background:#1e293b;border:1px solid ${accent};border-radius:14px;padding:24px;text-align:center;">
+    <h2 style="margin:0 0 10px;color:${accent};font-size:20px;">${esc(title)}</h2>
+    <p style="margin:0 0 20px;line-height:1.5;color:#cbd5e1;font-size:14px;">${esc(message)}</p>
+    <a href="/auth.html#vault" style="display:inline-block;padding:10px 18px;background:${accent};color:#0f172a;font-weight:700;text-decoration:none;border-radius:8px;font-size:13px;">Return to Dashboard</a>
+  </div>
+  <script>
+    if (window.opener) {
+      try { window.opener.postMessage({ type: 'gdrive-oauth-complete', ok: ${ok ? 'true' : 'false'} }, '*'); } catch {}
+    }
+  </script>
+</body></html>`;
   }
 
   private isDashboardAuthorized(req: express.Request): boolean {
@@ -2791,6 +2834,82 @@ export class ApiServer {
         failed: results.length - succeeded,
         results,
       });
+    });
+
+    // -------------------------------------------------------------------------
+    // GOOGLE DRIVE STORAGE OAUTH & STATUS
+    // -------------------------------------------------------------------------
+    this.app.get('/api/storage/gdrive/status', this.requireDashboardAuth.bind(this), async (req, res) => {
+      try {
+        const live = req.query.live === '1' || req.query.live === 'true';
+        const health = await getGoogleDriveHealth(live);
+        res.json({
+          success: true,
+          storageMode: config.DELETED_MESSAGE_MEDIA_STORAGE,
+          redirectUri: this.resolveGDriveRedirectUri(req),
+          ...health,
+        });
+      } catch (err: any) {
+        res.status(500).json({ success: false, error: err?.message || 'Failed to inspect Google Drive status' });
+      }
+    });
+
+    this.app.get('/api/storage/gdrive/auth-url', this.requireDashboardAuth.bind(this), (req, res) => {
+      try {
+        const now = Date.now();
+        for (const [k, v] of this.gdriveOAuthStates) {
+          if (v.expiresAt < now) this.gdriveOAuthStates.delete(k);
+        }
+        const redirectUri = this.resolveGDriveRedirectUri(req);
+        const state = crypto.randomBytes(24).toString('hex');
+        this.gdriveOAuthStates.set(state, { redirectUri, expiresAt: now + 10 * 60_000 });
+        const authUrl = getGoogleDriveAuthUrl(redirectUri, state);
+        res.json({ success: true, authUrl, redirectUri });
+      } catch (err: any) {
+        res.status(400).json({ success: false, error: err?.message || 'Google Drive client ID is not configured' });
+      }
+    });
+
+    this.app.get('/api/storage/gdrive/callback', async (req, res) => {
+      const oauthError = String(req.query.error || '');
+      const state = String(req.query.state || '');
+      const code = String(req.query.code || '');
+
+      if (oauthError) {
+        res.status(400).send(this.renderOAuthResultHtml('Google Drive Authorization Cancelled', `Google returned: ${oauthError}`, false));
+        return;
+      }
+
+      const pending = this.gdriveOAuthStates.get(state);
+      this.gdriveOAuthStates.delete(state);
+      if (!pending || pending.expiresAt < Date.now()) {
+        res.status(400).send(this.renderOAuthResultHtml('Authorization Session Expired', 'Start the Google Drive connect flow again from the dashboard Vault tab.', false));
+        return;
+      }
+
+      if (!code) {
+        res.status(400).send(this.renderOAuthResultHtml('Missing Authorization Code', 'Google OAuth callback did not include an authorization code.', false));
+        return;
+      }
+
+      try {
+        const result = await exchangeGoogleDriveCode(code, pending.redirectUri);
+        const accountLabel = result.email ? ` (${result.email})` : '';
+        res.send(
+          this.renderOAuthResultHtml(
+            'Google Drive Connected',
+            `Saved OAuth refresh token${accountLabel}. Ensure DELETED_MESSAGE_MEDIA_STORAGE=gdrive is set in your environment.`,
+            true
+          )
+        );
+      } catch (err: any) {
+        res.status(500).send(this.renderOAuthResultHtml('Google Drive Connection Failed', err?.message || 'Token exchange failed.', false));
+      }
+    });
+
+    this.app.post('/api/storage/gdrive/disconnect', this.requireDashboardAuth.bind(this), (_req, res) => {
+      clearStoredOAuthState();
+      res.json({ success: true, message: 'Cleared dashboard-stored Google Drive OAuth token.' });
     });
 
     // -------------------------------------------------------------------------

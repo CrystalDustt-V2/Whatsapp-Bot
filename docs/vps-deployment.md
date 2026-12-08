@@ -29,7 +29,31 @@ If you do not own a domain yet, you can use the raw VPS IP:
 http://YOUR_VPS_IP:3001
 ```
 
-## Initial Server Setup
+## Automated Prerequisite Installer (Recommended on Fresh VPS)
+
+Whether you run natively with PM2/systemd or via Docker, run the built-in prerequisite installer from the cloned repository first:
+
+```bash
+bash scripts/setup-vps.sh
+```
+
+What `scripts/setup-vps.sh` installs and verifies across Ubuntu/Debian, RHEL/Rocky/Alma/Fedora, Alpine, and Arch Linux:
+- Build & system tools (`git`, `curl`, `python3`, `tar`, `xz`, `unzip`, `openssl`, C/C++ build toolchain)
+- Node.js 22 LTS + `npm` (plus automatic 2G `/swapfile` on low-RAM VPS if allowed)
+- `ffmpeg` + `ffprobe` (verifies `libwebp` + `libopus` codecs, with automatic static binary fallback)
+- Latest official `yt-dlp` in `/usr/local/bin/yt-dlp` (uses standalone zipapp on Alpine/musl)
+- Local Redis (`localhost:6379`) and global `pm2` process manager
+- Project bootstrap (`npm ci --include=dev`, `npx prisma generate`, `npm run build`, runtime dirs, and `npm run doctor`)
+
+Optional flags:
+- `--with-postgres`: install and start local PostgreSQL
+- `--with-docker`: install Docker Engine + Compose plugin
+- `--with-caddy`: install Caddy reverse proxy for automatic HTTPS
+- `--with-systemd`: create and enable `/etc/systemd/system/whatsapp-bot.service`
+- `--with-firewall`: configure UFW (`OpenSSH`, port `3001`, and `80`/`443` with Caddy)
+- `--dry-run`: inspect detected OS/arch and planned commands without changing the server
+
+## Initial Server Setup (Manual Docker Path)
 
 SSH into the VPS:
 

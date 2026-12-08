@@ -103,7 +103,11 @@ function checkRuntimeAndStorage(root) {
   const mediaWrite = testDirWritable(mediaAbs);
   const mediaStats = dirStats(mediaAbs);
   const maxTotalMb = Number(process.env.DELETED_MESSAGE_MEDIA_MAX_TOTAL_MB || '1024');
-  const capWarn = Number.isFinite(maxTotalMb) && maxTotalMb > 5120 ? `; note DELETED_MESSAGE_MEDIA_MAX_TOTAL_MB=${maxTotalMb} MB may exceed free panel disk` : '';
+  const storageMode = normalizeStorageMode(process.env.DELETED_MESSAGE_MEDIA_STORAGE);
+  const skipDiskCapWarn = storageMode === 'gdrive' && process.env.GOOGLE_DRIVE_LOCAL_CACHE === 'false';
+  const capWarn = !skipDiskCapWarn && Number.isFinite(maxTotalMb) && maxTotalMb > 5120
+    ? `; note DELETED_MESSAGE_MEDIA_MAX_TOTAL_MB=${maxTotalMb} MB may exceed free panel disk`
+    : '';
 
   results.push({
     category: 'Storage',
@@ -291,12 +295,109 @@ async function checkRedis() {
   }
 }
 
-async function checkMegaStorage() {
-  const mode = (process.env.DELETED_MESSAGE_MEDIA_STORAGE || 'local').trim().toLowerCase();
-  if (mode !== 'mega') {
-    return { category: 'Storage', name: 'MEGA Cloud', status: 'info', detail: 'DELETED_MESSAGE_MEDIA_STORAGE=local (cloud upload disabled)' };
+function normalizeStorageMode(raw) {
+  const v = String(raw || 'local').trim().toLowerCase();
+  if (v === 'mega') return 'mega';
+  if (['gdrive', 'google-drive', 'google_drive', 'google', 'drive'].includes(v)) return 'gdrive';
+  return 'local';
+}
+
+async function checkGoogleDriveStorage(root) {
+  const clientId = process.env.GOOGLE_DRIVE_CLIENT_ID?.trim();
+  const clientSecret = process.env.GOOGLE_DRIVE_CLIENT_SECRET?.trim();
+  let refreshToken = process.env.GOOGLE_DRIVE_REFRESH_TOKEN?.trim();
+  const sessionRel = process.env.SESSION_PATH?.trim() || 'sessions';
+  const sessionAbs = path.isAbsolute(sessionRel) ? sessionRel : path.join(root, sessionRel);
+  const oauthStore = path.join(sessionAbs, 'gdrive-oauth.json');
+
+  if (!refreshToken && existsSync(oauthStore)) {
+    try {
+      const parsed = JSON.parse(readFileSync(oauthStore, 'utf8'));
+      if (parsed?.refreshToken) refreshToken = String(parsed.refreshToken).trim();
+    } catch {
+      // Ignore unreadable cache file
+    }
   }
 
+  if (!clientId || !clientSecret || !refreshToken) {
+    if (process.env.GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON?.trim()) {
+      return {
+        category: 'Storage',
+        name: 'Google Drive',
+        status: 'warn',
+        detail: 'GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON set (note: personal Google One storage requires OAuth2 user credentials)',
+      };
+    }
+    const missing = [!clientId && 'GOOGLE_DRIVE_CLIENT_ID', !clientSecret && 'GOOGLE_DRIVE_CLIENT_SECRET', !refreshToken && 'GOOGLE_DRIVE_REFRESH_TOKEN'].filter(Boolean);
+    return {
+      category: 'Storage',
+      name: 'Google Drive',
+      status: 'fail',
+      detail: `Missing ${missing.join(', ')} while storage=gdrive (run "npm run gdrive:auth" or connect in Dashboard Vault)`,
+    };
+  }
+
+  try {
+    const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: clientId,
+        client_secret: clientSecret,
+        refresh_token: refreshToken,
+        grant_type: 'refresh_token',
+      }).toString(),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const tokenBody = await tokenRes.text();
+    if (!tokenRes.ok) {
+      return { category: 'Storage', name: 'Google Drive', status: 'fail', detail: `OAuth token refresh failed (${tokenRes.status}): ${tokenBody.slice(0, 180)}` };
+    }
+
+    const tokenJson = JSON.parse(tokenBody);
+    const aboutRes = await fetch(
+      'https://www.googleapis.com/drive/v3/about?fields=user(emailAddress),storageQuota(limit,usage)',
+      { headers: { authorization: `Bearer ${tokenJson.access_token}` }, signal: AbortSignal.timeout(10_000) }
+    );
+    if (!aboutRes.ok) {
+      return { category: 'Storage', name: 'Google Drive', status: 'fail', detail: `Drive about API HTTP ${aboutRes.status}` };
+    }
+
+    const about = await aboutRes.json();
+    const email = about.user?.emailAddress ? maskEmail(about.user.emailAddress) : 'authorized user';
+    const quota = about.storageQuota || {};
+    const quotaStr = quota.limit ? `, ${formatGb(Number(quota.usage || 0))} / ${formatGb(Number(quota.limit))} used` : '';
+    const folderLabel = process.env.GOOGLE_DRIVE_FOLDER_ID?.trim() || process.env.GOOGLE_DRIVE_FOLDER_PATH?.trim() || 'whatsapp-halfbot/deleted-media';
+
+    return {
+      category: 'Storage',
+      name: 'Google Drive',
+      status: 'ok',
+      detail: `Connected as ${email} (folder "${folderLabel}"${quotaStr})`,
+    };
+  } catch (err) {
+    return {
+      category: 'Storage',
+      name: 'Google Drive',
+      status: 'fail',
+      detail: `Google Drive check failed: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+async function checkCloudStorage(root) {
+  const mode = normalizeStorageMode(process.env.DELETED_MESSAGE_MEDIA_STORAGE);
+  if (mode === 'gdrive') {
+    return checkGoogleDriveStorage(root);
+  }
+  if (mode !== 'mega') {
+    return { category: 'Storage', name: 'Cloud Media', status: 'info', detail: 'DELETED_MESSAGE_MEDIA_STORAGE=local (cloud upload disabled)' };
+  }
+
+  return checkMegaStorage();
+}
+
+async function checkMegaStorage() {
   const email = process.env.MEGA_EMAIL?.trim();
   const password = process.env.MEGA_PASSWORD?.trim();
   const folderPath = (process.env.MEGA_FOLDER_PATH || '').trim();
@@ -494,14 +595,14 @@ async function runDoctor({ root = path.resolve(__dirname, '..'), print = true } 
     ...checkMediaBinaries(root),
   ];
 
-  const [dbResult, redisResult, megaResult, integrationResults] = await Promise.all([
+  const [dbResult, redisResult, cloudResult, integrationResults] = await Promise.all([
     checkDatabase(root),
     checkRedis(),
-    checkMegaStorage(),
+    checkCloudStorage(root),
     checkIntegrations(),
   ]);
 
-  const results = [...staticChecks, dbResult, redisResult, megaResult, ...integrationResults];
+  const results = [...staticChecks, dbResult, redisResult, cloudResult, ...integrationResults];
 
   if (print) {
     console.log('=== Bot Environment Doctor ===');
