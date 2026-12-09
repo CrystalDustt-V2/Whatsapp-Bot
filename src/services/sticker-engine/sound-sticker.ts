@@ -1,5 +1,4 @@
 import {
-  encryptedStream,
   generateWAMessageFromContent,
   getContentType,
   getMediaKeys,
@@ -18,21 +17,28 @@ import * as path from 'path';
 import { promisify } from 'util';
 import {
   ensureSoundStickerProtoPatch,
+  registerPendingSoundSticker,
+  unregisterPendingSoundSticker,
   unwrapExtendedMessage,
-  type SoundStickerMessageContent,
 } from '../sound-sticker-proto';
-import { MAX_STICKER_DURATION_SECONDS, probeMediaBuffer } from './rendering/animated';
-import type { StickerAudioEffect } from './types';
+import StickerMetadataManager from './metadata';
+import {
+  MAX_STICKER_DURATION_SECONDS,
+  probeMediaBuffer,
+  renderAnimatedStickerWebp,
+  resolveMediaBinary,
+} from './rendering/animated';
+import type { AnimatedStickerOptions, StickerAudioEffect } from './types';
 
 const execFileAsync = promisify(execFile);
 const mkdtemp = promisify(fs.mkdtemp);
 const writeFile = promisify(fs.writeFile);
 const readFile = promisify(fs.readFile);
-const unlink = promisify(fs.unlink);
 const rm = promisify(fs.rm);
 
 const STREAMING_SIDECAR_CHUNK_SIZE = 64 * 1024;
 const AES_BLOCK_SIZE = 16;
+const metadataManager = new StickerMetadataManager();
 
 ensureSoundStickerProtoPatch();
 
@@ -50,6 +56,14 @@ export interface TranscodedStickerAudio {
   waveform: Uint8Array;
 }
 
+export interface GeneratedSoundStickerMedia {
+  stickerBuffer: Buffer;
+  audioBuffer: Buffer;
+  seconds: number;
+  waveform: Uint8Array;
+  isAnimated: boolean;
+}
+
 export interface SendSoundStickerParams {
   stickerWebp: Buffer;
   audioOgg: Buffer;
@@ -57,10 +71,13 @@ export interface SendSoundStickerParams {
   waveform?: Uint8Array;
   isAnimated: boolean;
   quoted?: WAMessage;
+  packName?: string;
+  author?: string;
+  emojis?: string[];
 }
 
 function ffmpegBinary(): string {
-  return process.env.FFMPEG_PATH?.trim() || 'ffmpeg';
+  return resolveMediaBinary('ffmpeg', process.env.FFMPEG_PATH);
 }
 
 export class NoAudioTrackError extends Error {
@@ -182,7 +199,7 @@ export async function transcodeToStickerOpus(
     if (startSeconds > 0) {
       args.push('-ss', startSeconds.toFixed(2));
     }
-    args.push('-i', inputPath, '-vn', '-sn', '-dn', '-t', durationSeconds.toFixed(2));
+    args.push('-i', inputPath, '-vn', '-sn', '-dn', '-map', '0:a:0', '-t', durationSeconds.toFixed(2));
 
     const audioFilters: string[] = [];
     if (options.audioEffect === 'bass') {
@@ -244,6 +261,38 @@ export async function transcodeToStickerOpus(
   }
 }
 
+/**
+ * Converts a video buffer into paired WhatsApp Sound Sticker payloads:
+ * - Animated 512x512 WebP (< 500 KB) with 0x5741 EXIF + sound-sha256
+ * - Mono 48kHz Ogg/Opus audio trimmed to matching duration
+ */
+export async function createSoundStickerFromVideo(
+  videoBuffer: Buffer,
+  inputExtension = 'mp4',
+  options: AnimatedStickerOptions & StickerAudioOptions & { emojis?: string[] } = {}
+): Promise<GeneratedSoundStickerMedia> {
+  const [rawWebp, audio] = await Promise.all([
+    renderAnimatedStickerWebp(videoBuffer, inputExtension, options),
+    transcodeToStickerOpus(videoBuffer, inputExtension, options),
+  ]);
+
+  const soundSha256 = crypto.createHash('sha256').update(audio.oggBuffer).digest('base64');
+  const stickerBuffer = await metadataManager.prepareSoundStickerWebp(rawWebp, {
+    packName: options.packName,
+    author: options.author,
+    emojis: options.emojis,
+    soundSha256,
+  });
+
+  return {
+    stickerBuffer,
+    audioBuffer: audio.oggBuffer,
+    seconds: audio.seconds,
+    waveform: audio.waveform,
+    isAnimated: true,
+  };
+}
+
 function buildQuotedContextInfo(
   jid: string,
   quoted?: WAMessage,
@@ -292,23 +341,25 @@ async function uploadAudioForSticker(
   seconds: number,
   waveform?: Uint8Array
 ): Promise<proto.Message.IAudioMessage> {
-  const { mediaKey, encFilePath, fileEncSha256, fileSha256, fileLength } = await encryptedStream(
-    oggBuffer,
-    'audio',
-    {}
-  );
+  const mediaKey = crypto.randomBytes(32);
+  const { cipherKey, iv, macKey } = await getMediaKeys(mediaKey, 'audio');
+  if (!cipherKey || !iv || !macKey) {
+    throw new Error('Failed to derive audio encryption keys.');
+  }
+
+  const aes = crypto.createCipheriv('aes-256-cbc', cipherKey, iv);
+  const ciphertext = Buffer.concat([aes.update(oggBuffer), aes.final()]);
+  const mac = crypto.createHmac('sha256', macKey).update(iv).update(ciphertext).digest().subarray(0, 10);
+  const encBytes = Buffer.concat([ciphertext, mac]);
+  const fileSha256 = crypto.createHash('sha256').update(oggBuffer).digest();
+  const fileEncSha256 = crypto.createHash('sha256').update(encBytes).digest();
+  const streamingSidecar = makeStreamingSidecar(Buffer.from(iv), Buffer.from(macKey), encBytes);
+
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'sticker-audio-enc-'));
+  const encFilePath = path.join(tmpDir, 'audio-enc');
 
   try {
-    const [{ iv, macKey }, encBytes] = await Promise.all([
-      getMediaKeys(mediaKey, 'audio'),
-      readFile(encFilePath),
-    ]);
-
-    if (!iv || !macKey) {
-      throw new Error('Failed to derive audio encryption keys.');
-    }
-
-    const streamingSidecar = makeStreamingSidecar(Buffer.from(iv), Buffer.from(macKey), encBytes);
+    await writeFile(encFilePath, encBytes);
     const { mediaUrl, directPath } = await socket.waUploadToServer(encFilePath, {
       fileEncSha256B64: fileEncSha256.toString('base64'),
       mediaType: 'audio',
@@ -320,22 +371,23 @@ async function uploadAudioForSticker(
       mimetype: 'audio/ogg; codecs=opus',
       fileSha256,
       fileEncSha256,
-      fileLength,
+      fileLength: oggBuffer.length,
       seconds,
-      ptt: true,
+      ptt: false,
       mediaKey,
       mediaKeyTimestamp: unixTimestampSeconds(),
       streamingSidecar,
       ...(waveform ? { waveform } : {}),
     };
   } finally {
-    await unlink(encFilePath).catch(() => {});
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
 /**
- * Uploads both WebP sticker and OGG/Opus audio payloads and relays a native WhatsApp
- * Sound Sticker (top-level field 134 audioStickerMessage wrapping stickerMessage + audioMessage).
+ * Uploads both WebP sticker (with sound-sha256 EXIF & animated container) and OGG/Opus
+ * audio payloads, attaches wire field 134/24/25/26 metadata to stickerMessage, and
+ * relays via socket.relayMessage so Baileys preserves <enc mediatype="sticker">.
  */
 export async function sendSoundSticker(
   socket: WASocket,
@@ -344,8 +396,16 @@ export async function sendSoundSticker(
 ): Promise<proto.WebMessageInfo> {
   ensureSoundStickerProtoPatch();
 
+  const soundSha256 = crypto.createHash('sha256').update(params.audioOgg).digest('base64');
+  const preparedWebp = await metadataManager.prepareSoundStickerWebp(params.stickerWebp, {
+    soundSha256,
+    emojis: params.emojis?.length ? params.emojis : ['🔊'],
+    packName: params.packName,
+    author: params.author,
+  });
+
   const [stickerPrepared, audioMessage] = await Promise.all([
-    prepareWAMessageMedia({ sticker: params.stickerWebp }, { upload: socket.waUploadToServer }),
+    prepareWAMessageMedia({ sticker: preparedWebp }, { upload: socket.waUploadToServer }),
     uploadAudioForSticker(socket, params.audioOgg, params.seconds, params.waveform),
   ]);
 
@@ -355,30 +415,43 @@ export async function sendSoundSticker(
 
   const userJid = socket.user?.id ? jidNormalizedUser(socket.user.id) : jid;
   const contextInfo = buildQuotedContextInfo(jid, params.quoted, userJid);
+  const emojiTag = (params.emojis?.length ? params.emojis : ['🔊']).join('');
 
-  const stickerPayload: SoundStickerMessageContent = {
+  const stickerPayload: proto.Message.IStickerMessage = {
     ...stickerPrepared.stickerMessage,
     mimetype: 'image/webp',
     width: 512,
     height: 512,
-    isAnimated: params.isAnimated,
+    isAnimated: true,
+    stickerSentTs: Date.now(),
     ...(contextInfo ? { contextInfo } : {}),
-    audioMessage,
   };
 
-  const compositeMessage = proto.Message.fromObject({
-    audioStickerMessage: {
-      message: {
-        stickerMessage: stickerPayload,
-      },
-    },
-  } as Record<string, any>);
-
-  const waMsg = generateWAMessageFromContent(jid, compositeMessage, { userJid });
-  await socket.relayMessage(jid, waMsg.message!, {
-    messageId: waMsg.key.id!,
-    additionalAttributes: { mediatype: 'sticker' },
+  const audioBytes = Buffer.from(proto.Message.AudioMessage.encode(audioMessage).finish());
+  const topLevelMessage = proto.Message.fromObject({
+    stickerMessage: stickerPayload,
   });
+
+  const waMsg = generateWAMessageFromContent(jid, topLevelMessage, { userJid });
+  const targetSticker = waMsg.message?.stickerMessage;
+  if (!targetSticker) {
+    throw new Error('Failed to build outgoing Sound Sticker payload.');
+  }
+
+  const pendingEntry = registerPendingSoundSticker(targetSticker, {
+    audioBytes,
+    premium: 0,
+    emojis: emojiTag || '🔊',
+  });
+
+  try {
+    await socket.relayMessage(jid, waMsg.message!, {
+      messageId: waMsg.key.id!,
+      additionalAttributes: { mediatype: 'sticker' },
+    });
+  } finally {
+    unregisterPendingSoundSticker(targetSticker, pendingEntry);
+  }
 
   return waMsg;
 }

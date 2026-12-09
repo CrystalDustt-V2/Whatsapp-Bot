@@ -24,12 +24,36 @@ export interface MediaProbeInfo {
   height: number;
 }
 
+export function resolveMediaBinary(name: 'ffmpeg' | 'ffprobe', envPath?: string): string {
+  const exe = process.platform === 'win32' ? `${name}.exe` : name;
+  const configured = envPath?.trim();
+  const explicitPath =
+    configured && (path.isAbsolute(configured) || configured.includes('/') || configured.includes('\\'))
+      ? path.resolve(process.cwd(), configured)
+      : '';
+
+  const localCandidates = [
+    explicitPath,
+    path.join(process.cwd(), '.local', 'bin', exe),
+    path.join(process.cwd(), 'bin', exe),
+    ...(process.platform !== 'win32' ? [`/home/container/.local/bin/${exe}`, `/home/container/bin/${exe}`] : []),
+  ].filter(Boolean);
+
+  for (const candidate of localCandidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  return configured || exe;
+}
+
 function ffmpegBinary(): string {
-  return process.env.FFMPEG_PATH?.trim() || 'ffmpeg';
+  return resolveMediaBinary('ffmpeg', process.env.FFMPEG_PATH);
 }
 
 function ffprobeBinary(): string {
-  return process.env.FFPROBE_PATH?.trim() || 'ffprobe';
+  return resolveMediaBinary('ffprobe', process.env.FFPROBE_PATH);
 }
 
 export function parseTimeToSeconds(raw: string | undefined): number | undefined {
@@ -176,6 +200,8 @@ export async function renderAnimatedStickerWebp(
       { fps: 12, quality: 45, duration: requestedDuration },
       { fps: 10, quality: 30, duration: requestedDuration },
       { fps: 8, quality: 20, duration: Math.min(requestedDuration, 6) },
+      { fps: 7, quality: 14, duration: Math.min(requestedDuration, 4) },
+      { fps: 5, quality: 8, duration: Math.min(requestedDuration, 3) },
     ];
 
     let bestBuffer: Buffer | null = null;

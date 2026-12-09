@@ -227,15 +227,30 @@ async function resolveVisualAndAudioInputs(
   return null;
 }
 
+async function sendReactionSafe(ctx: BotContext, emoji: string): Promise<void> {
+  const jid = ctx.message.key.remoteJid;
+  if (!jid || !ctx.message.key.id) return;
+  try {
+    await ctx.socket.sendMessage(jid, {
+      react: { text: emoji, key: ctx.message.key },
+    });
+  } catch {
+    // Ignore non-critical reaction feedback failures.
+  }
+}
+
 export async function executeSoundSticker(ctx: BotContext, parsed: ParsedStickerOptions): Promise<void> {
   if (parsed.helpRequested) {
     await ctx.reply(sendSoundStickerHelp());
     return;
   }
 
+  await sendReactionSafe(ctx, '⏳');
+
   try {
     const resolved = await resolveVisualAndAudioInputs(ctx, parsed);
     if (!resolved) {
+      await sendReactionSafe(ctx, '');
       await ctx.reply(
         formatUsageError({
           command: 'ssticker',
@@ -272,7 +287,9 @@ export async function executeSoundSticker(ctx: BotContext, parsed: ParsedSticker
       isAnimated: builtSticker.isAnimated,
       quoted: ctx.message,
     });
+    await sendReactionSafe(ctx, '🔊');
   } catch (err) {
+    await sendReactionSafe(ctx, '');
     if (err instanceof MediaSizeError) {
       await ctx.reply(
         formatFailed({
