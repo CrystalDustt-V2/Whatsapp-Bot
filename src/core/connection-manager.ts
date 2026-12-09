@@ -14,6 +14,7 @@ import qrcode from 'qrcode';
 import logger from './logger';
 import config from '../config';
 import { MessageContentStore, normalizeOutgoingSelfJid, TtlCacheStore } from './baileys-session-store';
+import { ensureBaileysProxyEnvironmentOnce, getBaileysSocketAxiosOptions } from './baileys-proxy';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -215,7 +216,13 @@ export class ConnectionManager {
     );
     await this.clearStalePairingCreds(state, saveCreds);
 
-    const { version, isLatest, error } = await fetchLatestWaWebVersion({ timeout: 10000 } as any);
+    await ensureBaileysProxyEnvironmentOnce();
+    const baileysAxiosOptions = getBaileysSocketAxiosOptions();
+
+    const { version, isLatest, error } = await fetchLatestWaWebVersion({
+      timeout: 10000,
+      ...baileysAxiosOptions,
+    } as any);
 
     if (error) {
       logger.warn({ err: error }, 'Could not fetch latest WhatsApp Web version, using bundled Baileys version');
@@ -239,6 +246,7 @@ export class ConnectionManager {
       generateHighQualityLinkPreview: false,
       msgRetryCounterCache: this.msgRetryCounterCache,
       userDevicesCache: this.userDevicesCache,
+      options: baileysAxiosOptions as any,
       getMessage: async (key) => this.messageStore.get(key),
       cachedGroupMetadata: async (jid) => this.groupMetadataCache.get<GroupMetadata>(jid),
       appStateMacVerification: {

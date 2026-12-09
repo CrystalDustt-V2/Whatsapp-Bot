@@ -30,6 +30,7 @@ import loadCommands from './commands';
 import config from './config';
 import { initApiServer } from './core/api-server';
 import { ConnectionManager } from './core/connection-manager';
+import { ensureBaileysProxyEnvironmentOnce } from './core/baileys-proxy';
 import logger from './core/logger';
 import { MessageHandler } from './core/message-handler';
 import { ensureSoundStickerProtoPatch } from './services/sound-sticker-proto';
@@ -48,6 +49,7 @@ import { hydrateEconomyFromDatabase } from './commands/economy';
 
 async function main() {
   ensureSoundStickerProtoPatch();
+  await ensureBaileysProxyEnvironmentOnce();
   logger.info('Starting WhatsApp Hybrid Bot...');
 
   const dbConnected = await connectDatabase();
