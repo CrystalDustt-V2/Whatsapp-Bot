@@ -445,9 +445,12 @@ export async function sendSoundSticker(
   });
 
   try {
+    // Do NOT pass mediatype as an additional attribute: Baileys puts it on the
+    // <message> node, and WhatsApp rejects type="text" + mediatype="sticker"
+    // with ack 479 (SMAX_INVALID). The <enc> nodes still get mediatype="sticker"
+    // from getMediaType inside relayMessage.
     await socket.relayMessage(jid, waMsg.message!, {
       messageId: waMsg.key.id!,
-      additionalAttributes: { mediatype: 'sticker' },
     });
   } finally {
     unregisterPendingSoundSticker(targetSticker, pendingEntry);
