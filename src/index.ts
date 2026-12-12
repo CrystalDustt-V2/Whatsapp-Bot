@@ -139,6 +139,29 @@ async function main() {
 
       const messageHandler = new MessageHandler(socket);
 
+      // One promise chain per chat (see the upsert handler below). The
+      // entry for a chat is removed when its chain settles and it is
+      // still the latest entry, so the map does not grow forever. A
+      // failed message is logged and does not break later messages
+      // in the same chat.
+      const chatChains = new Map<string, Promise<void>>();
+      const enqueueForChat = (chatJid: string, task: () => Promise<void>): void => {
+        const previous = chatChains.get(chatJid) ?? Promise.resolve();
+        const next = previous.catch(() => {}).then(task);
+        const settled = next.then(
+          () => {},
+          (err) => {
+            logger.error({ err, chatJid }, 'Queued message handling failed');
+          }
+        );
+        chatChains.set(chatJid, settled);
+        void settled.finally(() => {
+          if (chatChains.get(chatJid) === settled) {
+            chatChains.delete(chatJid);
+          }
+        });
+      };
+
       socket.ev.on('messages.upsert', async (m) => {
         const messages = m.messages;
         if (!messages) return;
@@ -175,7 +198,11 @@ async function main() {
             continue;
           }
 
-          await messageHandler.handleMessage(msg);
+          // One promise chain per chat: messages in the same chat run in
+          // order, messages in different chats run in parallel. A slow
+          // command (e.g. a ~1 minute .ai reply) in one chat no longer
+          // blocks commands in other chats.
+          enqueueForChat(msg.key.remoteJid || 'unknown', () => messageHandler.handleMessage(msg));
         }
       });
 
