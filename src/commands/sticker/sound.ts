@@ -5,6 +5,7 @@ import {
   sendSoundSticker,
   transcodeToStickerOpus,
 } from '../../services/sticker-engine/sound-sticker';
+import { measureAnimatedWebpDurationMs } from '../../services/sticker-engine/rendering/animated';
 import {
   downloadYtDlpAudioFile,
   downloadYtDlpVideoFile,
@@ -113,12 +114,17 @@ export async function attachAudioAndSendSticker(
   audioSource: SoundSourceInput,
   parsed: ParsedStickerOptions
 ): Promise<void> {
+  // Sync rule: an animated WebP loop is the clock, so the audio is cut to
+  // its measured length. A static image has no loop of its own, so the
+  // audio length becomes the frame's display length instead.
+  const visualDurationMs = isAnimated ? await measureAnimatedWebpDurationMs(webpBuffer) : 0;
   const transcodedAudio = await transcodeToStickerOpus(audioSource.buffer, audioSource.extension, {
     startSeconds: parsed.startSeconds,
     durationSeconds: parsed.durationSeconds,
     volume: parsed.volume,
     audioEffect: parsed.audioEffect,
     speed: parsed.speed,
+    ...(visualDurationMs > 0 ? { exactDurationSeconds: visualDurationMs / 1000 } : {}),
   });
 
   await sendSoundSticker(ctx.socket, ctx.message.key.remoteJid!, {
@@ -128,6 +134,9 @@ export async function attachAudioAndSendSticker(
     waveform: transcodedAudio.waveform,
     isAnimated,
     quoted: ctx.message,
+    ...(!isAnimated && transcodedAudio.durationMs > 0
+      ? { frameDurationMs: transcodedAudio.durationMs }
+      : {}),
   });
 }
 
@@ -268,16 +277,23 @@ export async function executeSoundSticker(ctx: BotContext, parsed: ParsedSticker
       return;
     }
 
-    const [builtSticker, transcodedAudio] = await Promise.all([
-      buildVisualStickerWebp(resolved.visual, parsed),
-      transcodeToStickerOpus(resolved.audio.buffer, resolved.audio.extension, {
-        startSeconds: parsed.startSeconds,
-        durationSeconds: parsed.durationSeconds,
-        volume: parsed.volume,
-        audioEffect: parsed.audioEffect,
-        speed: parsed.speed,
-      }),
-    ]);
+    // Visual first: the animated WebP's measured loop length is the clock
+    // the audio must match. Building both in parallel with the same
+    // requested duration drifted, because the WebP loop can end up
+    // shorter (input ends early, fps frame grid, size fallbacks) while
+    // the audio kept the requested length.
+    const builtSticker = await buildVisualStickerWebp(resolved.visual, parsed);
+    const visualDurationMs = builtSticker.isAnimated
+      ? await measureAnimatedWebpDurationMs(builtSticker.webpBuffer)
+      : 0;
+    const transcodedAudio = await transcodeToStickerOpus(resolved.audio.buffer, resolved.audio.extension, {
+      startSeconds: parsed.startSeconds,
+      durationSeconds: parsed.durationSeconds,
+      volume: parsed.volume,
+      audioEffect: parsed.audioEffect,
+      speed: parsed.speed,
+      ...(visualDurationMs > 0 ? { exactDurationSeconds: visualDurationMs / 1000 } : {}),
+    });
 
     await sendSoundSticker(ctx.socket, ctx.message.key.remoteJid!, {
       stickerWebp: builtSticker.webpBuffer,
@@ -286,6 +302,9 @@ export async function executeSoundSticker(ctx: BotContext, parsed: ParsedSticker
       waveform: transcodedAudio.waveform,
       isAnimated: builtSticker.isAnimated,
       quoted: ctx.message,
+      ...(!builtSticker.isAnimated && transcodedAudio.durationMs > 0
+        ? { frameDurationMs: transcodedAudio.durationMs }
+        : {}),
     });
     await sendReactionSafe(ctx, '🔊');
   } catch (err) {

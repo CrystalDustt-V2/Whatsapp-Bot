@@ -24,6 +24,7 @@ import {
 import StickerMetadataManager from './metadata';
 import {
   MAX_STICKER_DURATION_SECONDS,
+  measureAnimatedWebpDurationMs,
   probeMediaBuffer,
   renderAnimatedStickerWebp,
   resolveMediaBinary,
@@ -45,6 +46,13 @@ ensureSoundStickerProtoPatch();
 export interface StickerAudioOptions {
   startSeconds?: number;
   durationSeconds?: number;
+  /**
+   * When set, the audio is trimmed/padded to exactly this length (seconds,
+   * sub-second precision). Callers pass the measured duration of the paired
+   * animated WebP loop here so sound and picture stay in sync on every
+   * repeat instead of drifting apart by the difference each loop.
+   */
+  exactDurationSeconds?: number;
   volume?: number;
   audioEffect?: StickerAudioEffect;
   speed?: number;
@@ -54,6 +62,8 @@ export interface TranscodedStickerAudio {
   oggBuffer: Buffer;
   seconds: number;
   waveform: Uint8Array;
+  /** Measured duration of the transcoded Ogg in milliseconds. */
+  durationMs: number;
 }
 
 export interface GeneratedSoundStickerMedia {
@@ -62,6 +72,8 @@ export interface GeneratedSoundStickerMedia {
   seconds: number;
   waveform: Uint8Array;
   isAnimated: boolean;
+  /** Measured duration of one WebP loop in milliseconds. */
+  durationMs: number;
 }
 
 export interface SendSoundStickerParams {
@@ -74,6 +86,13 @@ export interface SendSoundStickerParams {
   packName?: string;
   author?: string;
   emojis?: string[];
+  /**
+   * For a static (single-frame) sticker, how long the one frame is shown
+   * per loop, in ms. Callers pass the audio's measured duration so the
+   * still image stays on screen for exactly one audio play per loop
+   * instead of the 1000ms default in prepareSoundStickerWebp.
+   */
+  frameDurationMs?: number;
 }
 
 function ffmpegBinary(): string {
@@ -151,7 +170,7 @@ async function computeWaveformFromOggFile(oggPath: string): Promise<Uint8Array> 
 
 export async function computeOggAudioInfo(
   oggBuffer: Buffer
-): Promise<{ seconds: number; waveform: Uint8Array }> {
+): Promise<{ seconds: number; waveform: Uint8Array; durationMs: number }> {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'sticker-ogg-info-'));
   const oggPath = path.join(dir, 'audio.ogg');
   try {
@@ -161,7 +180,7 @@ export async function computeOggAudioInfo(
       computeWaveformFromOggFile(oggPath),
     ]);
     const seconds = Math.max(1, Math.min(MAX_STICKER_DURATION_SECONDS, Math.round(probe.duration || 1)));
-    return { seconds, waveform };
+    return { seconds, waveform, durationMs: Math.round((probe.duration || 0) * 1000) };
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
@@ -190,6 +209,14 @@ export async function transcodeToStickerOpus(
     await writeFile(inputPath, inputBuffer);
 
     const startSeconds = Math.max(0, options.startSeconds || 0);
+    // exactDurationSeconds is the measured WebP loop length and wins over
+    // durationSeconds: it is what the recipient repeats, so the audio must
+    // be exactly this long. Without it, a shorter input or encoder frame
+    // padding leaves the audio a few dozen milliseconds off per loop.
+    const exactDurationSeconds =
+      options.exactDurationSeconds && Number.isFinite(options.exactDurationSeconds)
+        ? Math.min(MAX_STICKER_DURATION_SECONDS, Math.max(0.1, options.exactDurationSeconds))
+        : undefined;
     const durationSeconds = Math.min(
       MAX_STICKER_DURATION_SECONDS,
       Math.max(0.5, options.durationSeconds || MAX_STICKER_DURATION_SECONDS)
@@ -199,7 +226,9 @@ export async function transcodeToStickerOpus(
     if (startSeconds > 0) {
       args.push('-ss', startSeconds.toFixed(2));
     }
-    args.push('-i', inputPath, '-vn', '-sn', '-dn', '-map', '0:a:0', '-t', durationSeconds.toFixed(2));
+    const targetDurationSeconds = exactDurationSeconds ?? durationSeconds;
+
+    args.push('-i', inputPath, '-vn', '-sn', '-dn', '-map', '0:a:0', '-t', targetDurationSeconds.toFixed(3));
 
     const audioFilters: string[] = [];
     if (options.audioEffect === 'bass') {
@@ -222,6 +251,14 @@ export async function transcodeToStickerOpus(
     if (options.volume && Number.isFinite(options.volume)) {
       const clampedVol = Math.min(3, Math.max(0.1, options.volume));
       audioFilters.push(`volume=${clampedVol.toFixed(2)}`);
+    }
+
+    if (exactDurationSeconds !== undefined) {
+      // Pad short audio with silence and cut long audio to the exact loop
+      // length, so the Ogg stream itself (not just its rounded seconds
+      // field) is one WebP loop long. Runs after speed/volume/effects so
+      // those filters see the full clip first.
+      audioFilters.push(`apad,atrim=0:${exactDurationSeconds.toFixed(3)}`);
     }
 
     if (audioFilters.length) {
@@ -252,10 +289,14 @@ export async function transcodeToStickerOpus(
 
     const oggBuffer = await readFile(outputPath);
     const oggProbe = await probeMediaBuffer(oggBuffer, 'ogg');
-    const seconds = Math.max(1, Math.min(MAX_STICKER_DURATION_SECONDS, Math.round(oggProbe.duration || 1)));
+    const durationMs = Math.round((oggProbe.duration || 0) * 1000);
+    const seconds =
+      exactDurationSeconds !== undefined
+        ? Math.max(1, Math.min(MAX_STICKER_DURATION_SECONDS, Math.round(exactDurationSeconds)))
+        : Math.max(1, Math.min(MAX_STICKER_DURATION_SECONDS, Math.round(oggProbe.duration || 1)));
     const waveform = await computeWaveformFromOggFile(outputPath);
 
-    return { oggBuffer, seconds, waveform };
+    return { oggBuffer, seconds, waveform, durationMs };
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
@@ -271,10 +312,16 @@ export async function createSoundStickerFromVideo(
   inputExtension = 'mp4',
   options: AnimatedStickerOptions & StickerAudioOptions & { emojis?: string[] } = {}
 ): Promise<GeneratedSoundStickerMedia> {
-  const [rawWebp, audio] = await Promise.all([
-    renderAnimatedStickerWebp(videoBuffer, inputExtension, options),
-    transcodeToStickerOpus(videoBuffer, inputExtension, options),
-  ]);
+  // Visual first, then audio trimmed to the visual's measured loop length.
+  // Generating them in parallel with the same requested duration is what
+  // drifted: the WebP loop can end up shorter (input shorter than the
+  // request, fps frame grid) while the audio keeps the requested length.
+  const rawWebp = await renderAnimatedStickerWebp(videoBuffer, inputExtension, options);
+  const visualDurationMs = await measureAnimatedWebpDurationMs(rawWebp);
+  const audio = await transcodeToStickerOpus(videoBuffer, inputExtension, {
+    ...options,
+    ...(visualDurationMs > 0 ? { exactDurationSeconds: visualDurationMs / 1000 } : {}),
+  });
 
   const soundSha256 = crypto.createHash('sha256').update(audio.oggBuffer).digest('base64');
   const stickerBuffer = await metadataManager.prepareSoundStickerWebp(rawWebp, {
@@ -290,6 +337,7 @@ export async function createSoundStickerFromVideo(
     seconds: audio.seconds,
     waveform: audio.waveform,
     isAnimated: true,
+    durationMs: visualDurationMs > 0 ? visualDurationMs : audio.durationMs,
   };
 }
 
@@ -402,6 +450,7 @@ export async function sendSoundSticker(
     emojis: params.emojis?.length ? params.emojis : ['🔊'],
     packName: params.packName,
     author: params.author,
+    frameDurationMs: params.frameDurationMs,
   });
 
   const [stickerPrepared, audioMessage] = await Promise.all([
@@ -472,13 +521,34 @@ export async function sendStoredSoundStickerOrFallback(
 ): Promise<void> {
   if (params.audioBuffer && params.audioBuffer.length > 0) {
     const info = await computeOggAudioInfo(params.audioBuffer);
+    // A stored sticker's WebP loop and stored audio were not necessarily
+    // generated together: sync them here. Animated: re-trim the audio to
+    // the WebP loop. Static: hold the single frame for one audio play.
+    let audioOgg = params.audioBuffer;
+    let audioSeconds = params.audioSeconds || info.seconds;
+    let audioWaveform = info.waveform;
+    let frameDurationMs: number | undefined;
+    if (params.isAnimated) {
+      const visualDurationMs = await measureAnimatedWebpDurationMs(params.webpBuffer);
+      if (visualDurationMs > 0 && Math.abs(visualDurationMs - info.durationMs) > 20) {
+        const synced = await transcodeToStickerOpus(params.audioBuffer, 'ogg', {
+          exactDurationSeconds: visualDurationMs / 1000,
+        });
+        audioOgg = synced.oggBuffer;
+        audioSeconds = synced.seconds;
+        audioWaveform = synced.waveform;
+      }
+    } else {
+      frameDurationMs = info.durationMs > 0 ? info.durationMs : undefined;
+    }
     await sendSoundSticker(socket, jid, {
       stickerWebp: params.webpBuffer,
-      audioOgg: params.audioBuffer,
-      seconds: params.audioSeconds || info.seconds,
-      waveform: info.waveform,
+      audioOgg,
+      seconds: audioSeconds,
+      waveform: audioWaveform,
       isAnimated: Boolean(params.isAnimated),
       quoted: params.quoted,
+      frameDurationMs,
     });
     return;
   }

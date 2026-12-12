@@ -110,6 +110,28 @@ export async function probeMediaBuffer(buffer: Buffer, extension = 'bin'): Promi
   }
 }
 
+/**
+ * Total playback length of one loop of an animated WebP, in milliseconds,
+ * from the sum of its per-frame delays. Returns 0 when the buffer is not
+ * an animated WebP or has no delay information, so callers can fall back
+ * to the requested duration. This is the loop length the recipient's
+ * player actually repeats, so it is the duration the paired audio must
+ * match exactly, not the requested/input duration.
+ */
+export async function measureAnimatedWebpDurationMs(webpBuffer: Buffer): Promise<number> {
+  try {
+    const meta = await sharp(webpBuffer, { animated: true }).metadata();
+    const pages = meta.pages || 1;
+    if (pages <= 1 || !Array.isArray(meta.delay) || meta.delay.length === 0) {
+      return 0;
+    }
+    const total = meta.delay.reduce((sum, d) => sum + d, 0);
+    return Number.isFinite(total) && total > 0 ? Math.round(total) : 0;
+  } catch {
+    return 0;
+  }
+}
+
 function videoEffectFilter(effect?: string): string | null {
   switch (effect?.toLowerCase()) {
     case 'bw':
@@ -195,13 +217,18 @@ export async function renderAnimatedStickerWebp(
 
     const effectFilter = videoEffectFilter(options.effect);
 
+    // Quality presets degrade fps/quality to fit the size cap, but NEVER the
+    // duration: cutting the animation short while the audio keeps the
+    // requested length makes sound and picture drift apart by one cut
+    // length on every loop. The audio is trimmed to the measured visual
+    // duration instead (see measureAnimatedWebpDurationMs).
     const presets = [
       { fps: 15, quality: 65, duration: requestedDuration },
       { fps: 12, quality: 45, duration: requestedDuration },
       { fps: 10, quality: 30, duration: requestedDuration },
-      { fps: 8, quality: 20, duration: Math.min(requestedDuration, 6) },
-      { fps: 7, quality: 14, duration: Math.min(requestedDuration, 4) },
-      { fps: 5, quality: 8, duration: Math.min(requestedDuration, 3) },
+      { fps: 8, quality: 20, duration: requestedDuration },
+      { fps: 7, quality: 14, duration: requestedDuration },
+      { fps: 5, quality: 8, duration: requestedDuration },
     ];
 
     let bestBuffer: Buffer | null = null;
