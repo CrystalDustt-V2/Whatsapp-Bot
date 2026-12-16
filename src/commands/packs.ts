@@ -13,10 +13,11 @@ import {
   registerWebsiteAccountLink,
   removeWebsitePack,
   removeWebsiteSticker,
-  resolveRemotePackId,
   syncPackWithWebsite,
 } from '../services/pack-website-sync';
+import { getPhoneFromLid } from '../services/message-memory';
 import { stickerEngine } from '../services/sticker-engine';
+import { measureAnimatedWebpDurationMs } from '../services/sticker-engine/rendering/animated';
 import {
   NoAudioTrackError,
   sendStoredSoundStickerOrFallback,
@@ -89,33 +90,103 @@ function slug(value: string): string {
   return value.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 48);
 }
 
-function userKey(ctx: BotContext): string {
-  return (ctx.sender.jid || `${ctx.sender.phoneNumber}@s.whatsapp.net`).replace(/[^a-z0-9@._-]/gi, '_');
+function bareJid(jid: string): string {
+  return jid.replace(/:\d+(?=@)/, '');
 }
 
+// Pack ownership is keyed by phone number, never by raw sender JID: the
+// same person arrives as a LID in some chats and a phone JID in others,
+// and the owner's own messages carry the linked-device JID (with device
+// number), so keying by JID splits one library into several and orphans
+// it on relink. An unmapped LID keeps its bare LID key until the mapping
+// is learned; user() then migrates the library to the phone key.
+function userKey(ctx: BotContext): string {
+  const bare = bareJid(ctx.sender.jid || '');
+  if (bare.endsWith('@s.whatsapp.net')) return bare;
+  if (bare.endsWith('@lid')) {
+    const mapped = getPhoneFromLid(bare);
+    return mapped ? bareJid(mapped) : bare;
+  }
+  const digits = (ctx.sender.phoneNumber || '').replace(/\D/g, '');
+  return digits ? `${digits}@s.whatsapp.net` : bare.replace(/[^a-z0-9@._-]/gi, '_');
+}
+
+function legacyUserKeys(ctx: BotContext): string[] {
+  const raw = ctx.sender.jid || `${ctx.sender.phoneNumber}@s.whatsapp.net`;
+  const candidates = [
+    raw.replace(/[^a-z0-9@._-]/gi, '_'),
+    bareJid(raw),
+    bareJid(raw).replace(/[^a-z0-9@._-]/gi, '_'),
+  ];
+  return [...new Set(candidates)];
+}
+
+// One shared in-memory state for the whole process. Commands and the
+// background website-sync callbacks all mutate the same object graph, so
+// a slow command can no longer overwrite another command's changes with
+// a stale copy it loaded before an await (per-chat concurrency makes
+// that a real race). Writes are atomic (tmp file + rename) so a crash
+// mid-write cannot corrupt the index, and an unreadable index is backed
+// up instead of being silently overwritten with an empty one.
+let cachedState: PackState | null = null;
+
 function loadState(): PackState {
+  if (cachedState) return cachedState;
   try {
     const state = JSON.parse(fs.readFileSync(INDEX_FILE, 'utf8')) as PackState;
-    return state?.users ? state : { users: {} };
-  } catch {
-    return { users: {} };
+    cachedState = state?.users ? state : { users: {} };
+  } catch (err) {
+    if (fs.existsSync(INDEX_FILE)) {
+      const backup = `${INDEX_FILE}.corrupt-${Date.now()}`;
+      try {
+        fs.renameSync(INDEX_FILE, backup);
+        logger.error({ err, backup }, 'Sticker pack index was unreadable; backed it up and started empty');
+      } catch {
+        logger.error({ err }, 'Sticker pack index was unreadable and could not be backed up');
+      }
+    }
+    cachedState = { users: {} };
   }
+  return cachedState;
 }
 
 function saveState(state: PackState): void {
+  cachedState = state;
   fs.mkdirSync(STORE_DIR, { recursive: true });
-  fs.writeFileSync(INDEX_FILE, JSON.stringify(state, null, 2));
+  const tmpFile = `${INDEX_FILE}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2));
+  fs.renameSync(tmpFile, INDEX_FILE);
 }
 
 function user(state: PackState, ctx: BotContext): PackUser {
   const key = userKey(ctx);
+  if (!state.users[key]) {
+    // Move a library stored under a legacy key (raw, device, or LID JID)
+    // to the normalized phone key, sticker files included.
+    const legacyKey = legacyUserKeys(ctx).find((candidate) => candidate !== key && state.users[candidate]);
+    if (legacyKey) {
+      state.users[key] = state.users[legacyKey];
+      delete state.users[legacyKey];
+      const fromDir = path.join(STORE_DIR, legacyKey);
+      const toDir = path.join(STORE_DIR, key);
+      try {
+        if (fs.existsSync(fromDir) && !fs.existsSync(toDir)) fs.renameSync(fromDir, toDir);
+      } catch (err) {
+        logger.warn({ err, legacyKey, key }, 'Could not move sticker pack files to normalized owner key');
+      }
+      saveState(state);
+    }
+  }
+  // ctx.sender.phoneNumber is the LID number for LID senders, so only
+  // trust the phone digits derived from the normalized key.
+  const phoneDigits = key.endsWith('@s.whatsapp.net') ? key.split('@')[0] : '';
   state.users[key] ||= {
     displayName: ctx.sender.displayName,
-    phoneNumber: ctx.sender.phoneNumber,
+    phoneNumber: phoneDigits || ctx.sender.phoneNumber,
     packs: {},
   };
   state.users[key].displayName = ctx.sender.displayName;
-  state.users[key].phoneNumber = ctx.sender.phoneNumber;
+  if (phoneDigits) state.users[key].phoneNumber = phoneDigits;
   return state.users[key];
 }
 
@@ -216,7 +287,12 @@ async function preparePackStickerAssets(ctx: BotContext, pack: StickerPack): Pro
       smartCrop: true,
     });
     try {
-      const audio = await transcodeToStickerOpus(media.buffer, media.extension || 'mp4');
+      // Match the audio to the measured WebP loop length, same as
+      // .ssticker, so the stored pair does not drift on repeat.
+      const visualDurationMs = await measureAnimatedWebpDurationMs(webpBuffer);
+      const audio = await transcodeToStickerOpus(media.buffer, media.extension || 'mp4', {
+        ...(visualDurationMs > 0 ? { exactDurationSeconds: visualDurationMs / 1000 } : {}),
+      });
       audioBuffer = audio.oggBuffer;
       audioSeconds = audio.seconds;
     } catch (err) {
@@ -238,6 +314,22 @@ async function preparePackStickerAssets(ctx: BotContext, pack: StickerPack): Pro
         const opus = await transcodeToStickerOpus(rawAudio, 'bin');
         audioBuffer = opus.oggBuffer;
         audioSeconds = opus.seconds;
+      }
+      if (isAnimated && audioBuffer) {
+        // Store the pair already synced to the WebP loop, instead of
+        // relying on the send path to re-trim on every send.
+        const visualDurationMs = await measureAnimatedWebpDurationMs(webpBuffer);
+        if (visualDurationMs > 0) {
+          try {
+            const synced = await transcodeToStickerOpus(audioBuffer, 'ogg', {
+              exactDurationSeconds: visualDurationMs / 1000,
+            });
+            audioBuffer = synced.oggBuffer;
+            audioSeconds = synced.seconds;
+          } catch (err) {
+            logger.warn({ err }, 'Could not sync pack sound sticker audio to WebP loop; keeping original audio');
+          }
+        }
       }
     }
   } else {
@@ -434,7 +526,7 @@ export const PackSystemCommand = command('pack', ['stickerpack', 'spack'], Comma
   await ctx.reply('Usage: .pack <create|list|info|rename|delete|link|unlink|website|sync|export> ...');
 });
 
-export const PackUsageCommand = command('packuse', ['usepack', 'pstick', 'packsticker'], CommandCategory.PACK_USAGE, 'Add, send, and search saved stickers and sound stickers', 'packuse <add|send|sendall|random|remove|search|categories|category> ...', async (ctx) => {
+export const PackUsageCommand = command('packuse', ['usepack', 'pstick', 'packsticker'], CommandCategory.PACK_USAGE, 'Add, send, and search saved stickers and sound stickers', 'packuse <add|list|send|sendall|random|remove|search|categories|category> ...', async (ctx) => {
   const action = ctx.args[0]?.toLowerCase() || 'random';
   const state = loadState();
   const me = user(state, ctx);
@@ -460,6 +552,11 @@ export const PackUsageCommand = command('packuse', ['usepack', 'pstick', 'packst
 
     if (!prepared) {
       await ctx.reply('Reply to a sticker, sound sticker, image, or short video (WebP <= 2 MB) with .packuse add <pack-id> [label | tags].');
+      return;
+    }
+
+    if (me.packs[pack.id] !== pack) {
+      await ctx.reply('That pack was deleted while the sticker was being prepared.');
       return;
     }
 
@@ -503,15 +600,16 @@ export const PackUsageCommand = command('packuse', ['usepack', 'pstick', 'packst
       const packSnapshot = { ...pack, stickers: [...pack.stickers] };
       const itemSnapshot = { ...item };
       void (async () => {
-        const remoteId = pack.remoteId || resolveRemotePackId(packSnapshot, me.phoneNumber);
-        if (!pack.remoteId) {
+        let remoteId = pack.remoteId;
+        if (!remoteId) {
           const meta = await pushWebsitePackMetadata(ownerSnapshot, packSnapshot);
+          remoteId = meta.remoteId;
           updateStoredPackState(ownerKey, pack.id, (target) => {
             target.remoteId = meta.remoteId;
             target.lastSyncedAt = packSnapshot.lastSyncedAt;
           });
         }
-        const fileUrl = await pushWebsiteSticker(packSnapshot.remoteId || remoteId, itemSnapshot, prepared.webpBuffer);
+        const fileUrl = await pushWebsiteSticker(remoteId, itemSnapshot, prepared.webpBuffer);
         updateStoredPackState(ownerKey, pack.id, (target) => {
           target.lastSyncedAt = new Date().toISOString();
           const targetItem = target.stickers.find((s) => s.id === itemSnapshot.id);
@@ -525,6 +623,25 @@ export const PackUsageCommand = command('packuse', ['usepack', 'pstick', 'packst
       });
     }
     await ctx.reply(`Added ${audioFileName ? 'sound sticker' : 'sticker'} #${pack.stickers.length} to ${pack.name}.`);
+    return;
+  }
+
+  if (action === 'list') {
+    const pack = findPack(me, ctx.args[1]);
+    if (!pack) {
+      await ctx.reply('Usage: .packuse list <pack-id>');
+      return;
+    }
+    if (!pack.stickers.length) {
+      await ctx.reply(`${pack.name} is empty. Reply to a sticker, image, or video with .packuse add ${pack.id}.`);
+      return;
+    }
+    const lines = pack.stickers.map((sticker, index) => {
+      const badge = sticker.audioFileName ? ' [sound]' : sticker.isAnimated ? ' [anim]' : '';
+      const tags = sticker.tags.length ? ` (${sticker.tags.join(', ')})` : '';
+      return `${index + 1}. ${sticker.label || sticker.id}${badge}${tags}`;
+    });
+    await ctx.reply(`*${pack.name}* (${pack.stickers.length})\n${lines.join('\n')}\n\nSend one with .packuse send ${pack.id} <number>.`);
     return;
   }
 
@@ -618,7 +735,7 @@ export const PackUsageCommand = command('packuse', ['usepack', 'pstick', 'packst
     return;
   }
 
-  await ctx.reply('Usage: .packuse <add|send|sendall|random|remove|search|categories|category> ...');
+  await ctx.reply('Usage: .packuse <add|list|send|sendall|random|remove|search|categories|category> ...');
 });
 
 export const PackCommands = [PackSystemCommand, PackUsageCommand];
