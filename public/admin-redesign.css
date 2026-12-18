@@ -397,3 +397,36 @@ input::placeholder, textarea::placeholder { color: var(--text-dim); }
 .chat-item-avatar { width: 40px; height: 40px; }
 .chat-list-pane > div:first-child { flex-wrap: nowrap !important; }
 .chat-list-pane > div:first-child span { white-space: nowrap; }
+
+/* ---- Vertical-space reclaim v6 ---- */
+.content-area { padding-top: 16px; }
+.chat-hub { height: calc(100vh - 68px - 32px); }
+.chat-view-header { padding: 8px 14px; gap: 8px; }
+.chat-view-header select { flex: 0 1 175px; max-width: 175px; padding: 5px 8px; font-size: 12px; }
+.chat-view-header input[type="search"], .chat-view-header input[type="text"] { flex: 0 1 160px; padding: 5px 10px; font-size: 12px; }
+.chat-view-composer { padding: 8px 14px 10px; }
+.icon-action-btn { min-height: 28px; padding: 3px 9px; font-size: 11.5px; }
+.chat-view-composer textarea { min-height: 38px; padding: 8px 12px; }
+#composer-hint-text { font-size: 10.5px !important; }
+#btn-send-chat { padding: 7px 18px; }
+.bypass-toggle, .queue-toggle { padding: 4px 10px; font-size: 11.5px; }
+.filter-chips { gap: 5px; padding: 4px 14px 8px; }
+.chat-search-bar { padding: 10px 14px 6px; }
+.chat-item { padding: 7px 9px; }
+.chat-section-header { padding: 8px 10px 4px; }
+
+/* ---- Sticker Packs tab ---- */
+.pack-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); gap:16px; }
+.pack-card { cursor:pointer; transition:transform .15s ease,border-color .15s ease; }
+.pack-card:hover { transform:translateY(-2px); border-color:rgba(142,197,238,.55); }
+.pack-card h3 { margin:0 0 6px; font-size:17px; }
+.pack-meta { color:var(--text-muted); font-size:12.5px; line-height:1.6; }
+.pack-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+.pack-sticker-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:14px; }
+.pack-sticker { text-align:center; padding:12px; }
+.pack-sticker img { width:110px; height:110px; object-fit:contain; }
+.pack-sticker .pack-thumb-missing { width:110px; height:110px; margin:0 auto; display:grid; place-items:center; font-size:34px; background:rgba(142,197,238,.08); border-radius:16px; }
+.pack-sticker audio { width:100%; margin-top:8px; height:32px; }
+.pack-status { min-height:20px; font-size:13px; color:var(--accent); margin:10px 0; }
+.pack-form { display:flex; gap:10px; flex-wrap:wrap; align-items:end; }
+.pack-form label { display:flex; flex-direction:column; gap:5px; font-size:12px; color:var(--text-muted); }

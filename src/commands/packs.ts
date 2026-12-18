@@ -56,6 +56,7 @@ type PackSticker = {
 type StickerPack = {
   id: string;
   name: string;
+  description?: string;
   category?: string;
   remoteId?: string;
   lastSyncedAt?: string;
@@ -930,3 +931,298 @@ export const PackUsageCommand = command('packuse', ['usepack', 'pstick', 'packst
 });
 
 export const PackCommands = [PackSystemCommand, PackUsageCommand];
+
+// ---- Dashboard pack API ----------------------------------------------------
+// Used by src/core/api-server.ts (dashboard-auth protected). Owner is the
+// bot owner's phone-number key, same library the chat commands use.
+export class PackApiError extends Error {
+  statusCode: number;
+  constructor(message: string, statusCode = 400) { super(message); this.statusCode = statusCode; }
+}
+
+function dashboardOwner(state: PackState, phoneDigits?: string): { ownerKey: string; me: PackUser } {
+  const digits = (phoneDigits || config.OWNER_NUMBER || '').replace(/\D/g, '');
+  let ownerKey = digits ? `${digits}@s.whatsapp.net` : '';
+  if (!ownerKey || !state.users[ownerKey]) {
+    const keys = Object.keys(state.users);
+    if (!ownerKey && keys.length === 1) ownerKey = keys[0];
+    else if (!ownerKey) throw new PackApiError('Owner number is not configured.', 500);
+  }
+  state.users[ownerKey] ||= {
+    displayName: config.OWNER_NAME || 'Owner',
+    phoneNumber: ownerKey.split('@')[0],
+    packs: {},
+  };
+  return { ownerKey, me: state.users[ownerKey] };
+}
+
+function packSummary(pack: StickerPack) {
+  return {
+    id: pack.id, name: pack.name, description: pack.description || '',
+    category: pack.category || '', stickerCount: pack.stickers.length,
+    soundCount: pack.stickers.filter((s) => s.audioFileName).length,
+    remoteId: pack.remoteId || null,
+    websiteUrl: pack.remoteId ? buildPublicPackUrl(pack.remoteId) : null,
+    lastSyncedAt: pack.lastSyncedAt || null,
+    createdAt: pack.createdAt, updatedAt: pack.updatedAt,
+  };
+}
+
+export function dashboardListPacks(phoneDigits?: string) {
+  const { me } = dashboardOwner(loadState(), phoneDigits);
+  return Object.values(me.packs).map(packSummary)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+const THUMB_MAX_BYTES = 300 * 1024;
+const THUMB_TOTAL_BUDGET = 1200 * 1024;
+
+export function dashboardGetPack(phoneDigits: string | undefined, packId: string, withThumbs = false) {
+  const { ownerKey, me } = dashboardOwner(loadState(), phoneDigits);
+  const pack = findPack(me, packId);
+  if (!pack) throw new PackApiError('Pack not found.', 404);
+  let budget = THUMB_TOTAL_BUDGET;
+  const dir = path.join(STORE_DIR, ownerKey, pack.id);
+  const stickers = pack.stickers.map((sticker) => {
+    const out: Record<string, unknown> = {
+      id: sticker.id, label: sticker.label || '', tags: sticker.tags,
+      bytes: sticker.bytes, isAnimated: Boolean(sticker.isAnimated),
+      hasAudio: Boolean(sticker.audioFileName), audioBytes: sticker.audioBytes || 0,
+      audioSeconds: sticker.audioSeconds || null, createdAt: sticker.createdAt,
+      remoteSynced: Boolean(sticker.remoteSynced),
+      fileUrl: `/api/packs/${pack.id}/stickers/${sticker.id}/file`,
+      audioUrl: sticker.audioFileName ? `/api/packs/${pack.id}/stickers/${sticker.id}/audio` : null,
+    };
+    // Relay results truncate around 3M chars and binary cannot ride the
+    // JSON shim, so thumbnails/audio travel as capped base64 data URLs.
+    if (withThumbs && sticker.bytes <= THUMB_MAX_BYTES && sticker.bytes <= budget) {
+      try {
+        const buf = fs.readFileSync(path.join(dir, sticker.fileName));
+        out.dataUrl = `data:image/webp;base64,${buf.toString('base64')}`;
+        budget -= sticker.bytes;
+      } catch { /* missing file: placeholder in UI */ }
+    }
+    if (withThumbs && sticker.audioFileName && (sticker.audioBytes || 0) <= THUMB_MAX_BYTES
+        && (sticker.audioBytes || 0) <= budget) {
+      try {
+        const buf = fs.readFileSync(path.join(dir, sticker.audioFileName));
+        out.audioDataUrl = `data:audio/ogg;base64,${buf.toString('base64')}`;
+        budget -= sticker.audioBytes || 0;
+      } catch { /* ignore */ }
+    }
+    return out;
+  });
+  return { ...packSummary(pack), stickers };
+}
+
+export function dashboardCreatePack(phoneDigits: string | undefined, input: { name?: string; description?: string; category?: string }) {
+  const state = loadState();
+  const { ownerKey, me } = dashboardOwner(state, phoneDigits);
+  const name = String(input?.name || '').replace(/\s+/g, ' ').trim().slice(0, 64);
+  const id = slug(name);
+  if (!id) throw new PackApiError('Pack name is required.');
+  if (me.packs[id]) throw new PackApiError('Pack already exists.', 409);
+  if (Object.keys(me.packs).length >= MAX_PACKS_PER_USER) {
+    throw new PackApiError(`Pack limit reached (${MAX_PACKS_PER_USER}).`, 409);
+  }
+  const now = new Date().toISOString();
+  const pack: StickerPack = {
+    id, name,
+    description: String(input?.description || '').trim().slice(0, 300) || undefined,
+    category: String(input?.category || '').replace(/\s+/g, ' ').trim().slice(0, 40) || undefined,
+    createdAt: now, updatedAt: now, stickers: [],
+  };
+  me.packs[id] = pack;
+  saveState(state);
+  syncPackRowToDb(me, pack, ownerKey);
+  backgroundWebsiteMetadataSync(ownerKey, me, pack);
+  return packSummary(pack);
+}
+
+export function dashboardDeletePack(phoneDigits: string | undefined, packId: string) {
+  const state = loadState();
+  const { ownerKey, me } = dashboardOwner(state, phoneDigits);
+  const pack = findPack(me, packId);
+  if (!pack) throw new PackApiError('Pack not found.', 404);
+  const remoteId = pack.remoteId;
+  delete me.packs[pack.id];
+  const dir = path.resolve(STORE_DIR, ownerKey, pack.id);
+  if (dir.startsWith(path.resolve(STORE_DIR))) fs.rmSync(dir, { recursive: true, force: true });
+  saveState(state);
+  deleteStickerPackFromDb(remoteId || `${ownerKey}:${pack.id}`);
+  if (remoteId && isPackWebsiteSyncConfigured()) {
+    void removeWebsitePack(remoteId).catch((err) => {
+      logger.warn({ err: err instanceof Error ? err.message : err, remoteId }, 'Could not delete remote website pack');
+    });
+  }
+  return { deleted: pack.id };
+}
+
+async function prepareDashboardSticker(buffer: Buffer, pack: StickerPack): Promise<PreparedPackSticker> {
+  if (!buffer.length) throw new PackApiError('Empty upload.');
+  if (buffer.byteLength > MAX_PACK_INPUT_BYTES) throw new PackApiError('Media exceeds the 15 MB processing limit.', 413);
+  const isWebp = buffer.subarray(0, 4).toString() === 'RIFF' && buffer.subarray(8, 12).toString() === 'WEBP';
+  const isGif = buffer.subarray(0, 3).toString() === 'GIF';
+  const isMp4 = buffer.subarray(4, 8).toString() === 'ftyp';
+  const isWebm = buffer[0] === 0x1a && buffer[1] === 0x45 && buffer[2] === 0xdf && buffer[3] === 0xa3;
+  let webpBuffer: Buffer;
+  let audioBuffer: Buffer | undefined;
+  let audioSeconds: number | undefined;
+  let isAnimated = false;
+  if (isGif || isMp4 || isWebm) {
+    isAnimated = true;
+    const ext = isGif ? 'gif' : isWebm ? 'webm' : 'mp4';
+    webpBuffer = await stickerEngine.createAnimatedSticker(buffer, ext, {
+      packName: pack.name, author: STICKER_WATERMARK, smartCrop: true,
+    });
+    try {
+      const visualDurationMs = await measureAnimatedWebpDurationMs(webpBuffer);
+      const audio = await transcodeToStickerOpus(buffer, ext, {
+        ...(visualDurationMs > 0 ? { exactDurationSeconds: visualDurationMs / 1000 } : {}),
+      });
+      audioBuffer = audio.oggBuffer;
+      audioSeconds = audio.seconds;
+    } catch (err) {
+      if (!(err instanceof NoAudioTrackError)) throw err;
+    }
+  } else if (isWebp) {
+    const meta = await sharp(buffer, { animated: true }).metadata();
+    isAnimated = (meta.pages || 1) > 1;
+    webpBuffer = await stickerEngine.getMetadataManager().addMetadata(buffer, pack.name, STICKER_WATERMARK);
+  } else {
+    webpBuffer = await stickerEngine.createSticker(buffer, {
+      packName: pack.name, author: STICKER_WATERMARK, smartCrop: true,
+    });
+  }
+  if (webpBuffer.byteLength > MAX_STICKER_BYTES) {
+    throw new PackApiError('Converted sticker exceeds the 2 MB limit.', 413);
+  }
+  return { webpBuffer, audioBuffer, audioSeconds, isAnimated };
+}
+
+export async function dashboardAddSticker(
+  phoneDigits: string | undefined, packId: string,
+  input: { buffer: Buffer; label?: string; tags?: string[] },
+) {
+  const state = loadState();
+  const { ownerKey, me } = dashboardOwner(state, phoneDigits);
+  const pack = findPack(me, packId);
+  if (!pack) throw new PackApiError('Pack not found.', 404);
+  if (pack.stickers.length >= MAX_STICKERS_PER_PACK) {
+    throw new PackApiError(`Sticker limit reached (${MAX_STICKERS_PER_PACK}).`, 409);
+  }
+  let prepared: PreparedPackSticker;
+  try { prepared = await prepareDashboardSticker(input.buffer, pack); }
+  catch (err) {
+    if (err instanceof PackApiError) throw err;
+    throw new PackApiError('Could not convert that media into a pack sticker.');
+  }
+  if (me.packs[pack.id] !== pack) throw new PackApiError('That pack was deleted while the sticker was being prepared.', 409);
+  const baseName = `${Date.now()}-${randomUUID().slice(0, 8)}`;
+  const dir = path.join(STORE_DIR, ownerKey, pack.id);
+  fs.mkdirSync(dir, { recursive: true });
+  const fileName = `${baseName}.webp`;
+  fs.writeFileSync(path.join(dir, fileName), prepared.webpBuffer);
+  let audioFileName: string | undefined;
+  if (prepared.audioBuffer) {
+    audioFileName = `${baseName}.ogg`;
+    fs.writeFileSync(path.join(dir, audioFileName), prepared.audioBuffer);
+  }
+  const item: PackSticker = {
+    id: randomUUID().slice(0, 8),
+    label: String(input.label || '').trim().slice(0, 48) || undefined,
+    tags: (input.tags || []).map((t) => String(t).trim().toLowerCase()).filter(Boolean).slice(0, 12),
+    fileName, bytes: prepared.webpBuffer.byteLength,
+    audioFileName, audioBytes: prepared.audioBuffer?.byteLength,
+    audioSeconds: prepared.audioSeconds,
+    isAnimated: prepared.isAnimated || undefined,
+    createdAt: new Date().toISOString(),
+  };
+  pack.stickers.push(item);
+  pack.updatedAt = new Date().toISOString();
+  saveState(state);
+  syncPackRowToDb(me, pack, ownerKey);
+  if (isPackWebsiteSyncConfigured()) {
+    const ownerSnapshot = { displayName: me.displayName, phoneNumber: me.phoneNumber, link: me.link };
+    const packSnapshot = { ...pack, stickers: [...pack.stickers] };
+    const itemSnapshot = { ...item };
+    void (async () => {
+      let remoteId = pack.remoteId;
+      if (!remoteId) {
+        const meta = await pushWebsitePackMetadata(ownerSnapshot, packSnapshot);
+        remoteId = meta.remoteId;
+        updateStoredPackState(ownerKey, pack.id, (target) => { target.remoteId = meta.remoteId; });
+      }
+      const fileUrl = await pushWebsiteSticker(remoteId, itemSnapshot, prepared.webpBuffer, prepared.audioBuffer);
+      updateStoredPackState(ownerKey, pack.id, (target) => {
+        target.lastSyncedAt = new Date().toISOString();
+        const targetItem = target.stickers.find((s) => s.id === itemSnapshot.id);
+        if (targetItem) {
+          targetItem.remoteSynced = true;
+          if (fileUrl) targetItem.remoteFileUrl = fileUrl;
+          if (itemSnapshot.remoteAudioUrl) targetItem.remoteAudioUrl = itemSnapshot.remoteAudioUrl;
+        }
+      });
+    })().catch((err) => {
+      logger.warn({ err: err instanceof Error ? err.message : err, packId: pack.id, stickerId: item.id }, 'Background sticker website upload failed');
+    });
+  }
+  return { sticker: { id: item.id, label: item.label || '', hasAudio: Boolean(audioFileName), isAnimated: Boolean(item.isAnimated) }, pack: packSummary(pack) };
+}
+
+export function dashboardDeleteSticker(phoneDigits: string | undefined, packId: string, stickerId: string) {
+  const state = loadState();
+  const { ownerKey, me } = dashboardOwner(state, phoneDigits);
+  const pack = findPack(me, packId);
+  if (!pack) throw new PackApiError('Pack not found.', 404);
+  const sticker = pack.stickers.find((s) => s.id === stickerId);
+  if (!sticker) throw new PackApiError('Sticker not found.', 404);
+  const dir = path.join(STORE_DIR, ownerKey, pack.id);
+  fs.rmSync(path.join(dir, sticker.fileName), { force: true });
+  if (sticker.audioFileName) fs.rmSync(path.join(dir, sticker.audioFileName), { force: true });
+  pack.stickers = pack.stickers.filter((s) => s.id !== sticker.id);
+  pack.updatedAt = new Date().toISOString();
+  saveState(state);
+  syncPackRowToDb(me, pack, ownerKey);
+  if (pack.remoteId && isPackWebsiteSyncConfigured()) {
+    void removeWebsiteSticker(pack.remoteId, sticker.id).catch((err) => {
+      logger.warn({ err: err instanceof Error ? err.message : err, packId: pack.id, stickerId: sticker.id }, 'Could not remove sticker from website');
+    });
+  }
+  return { deleted: sticker.id, pack: packSummary(pack) };
+}
+
+export async function dashboardSyncPack(phoneDigits: string | undefined, packId: string) {
+  const state = loadState();
+  const { ownerKey, me } = dashboardOwner(state, phoneDigits);
+  const pack = findPack(me, packId);
+  if (!pack) throw new PackApiError('Pack not found.', 404);
+  if (!isPackWebsiteSyncConfigured()) {
+    throw new PackApiError('WEBSITE_PACK_API_BASE_URL and WEBSITE_PACK_API_TOKEN are not configured.', 503);
+  }
+  const result = await syncPackWithWebsite(me, pack, path.join(STORE_DIR, ownerKey, pack.id));
+  saveState(state);
+  syncPackRowToDb(me, pack, ownerKey);
+  recordLogToDb('pack_sync', `Synced pack ${pack.id} to website from dashboard`, { owner: me.phoneNumber });
+  return { ...result, pack: packSummary(pack) };
+}
+
+export function dashboardReadStickerFile(
+  phoneDigits: string | undefined, packId: string, stickerId: string, kind: 'file' | 'audio',
+): { buffer: Buffer; contentType: string } {
+  const { ownerKey, me } = dashboardOwner(loadState(), phoneDigits);
+  const pack = findPack(me, packId);
+  if (!pack) throw new PackApiError('Pack not found.', 404);
+  const sticker = pack.stickers.find((s) => s.id === stickerId);
+  if (!sticker) throw new PackApiError('Sticker not found.', 404);
+  const fileName = kind === 'audio' ? sticker.audioFileName : sticker.fileName;
+  if (!fileName || !isSafeFileName(fileName)) throw new PackApiError('File not found.', 404);
+  const dir = path.resolve(STORE_DIR, ownerKey, pack.id);
+  const resolved = path.resolve(dir, fileName);
+  if (!resolved.startsWith(dir + path.sep)) throw new PackApiError('File not found.', 404);
+  if (!fs.existsSync(resolved)) throw new PackApiError('File not found.', 404);
+  return {
+    buffer: fs.readFileSync(resolved),
+    contentType: kind === 'audio' ? 'audio/ogg' : 'image/webp',
+  };
+}

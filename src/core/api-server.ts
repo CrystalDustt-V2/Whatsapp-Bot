@@ -35,6 +35,17 @@ import {
 import { sendRecoveredMedia, formatRecord } from '../commands/utility/deleted';
 import { messageInfo, mergeMessageInfo, receiptInfo, whatsappTimestamp, type DashboardMessageInfo } from '../services/dashboard-message-info';
 import { DashboardState } from '../services/dashboard-state';
+import {
+  PackApiError,
+  dashboardAddSticker,
+  dashboardCreatePack,
+  dashboardDeletePack,
+  dashboardDeleteSticker,
+  dashboardGetPack,
+  dashboardListPacks,
+  dashboardReadStickerFile,
+  dashboardSyncPack,
+} from '../commands/packs';
 import { OutboundQueue, UnrecoverableError, type OutboundMessage } from './outbound-queue';
 import type { ConnectionManager } from './connection-manager';
 import {
@@ -3054,6 +3065,81 @@ export class ApiServer {
         res.status(500).send(err?.message || 'Error reading media buffer');
       }
     });
+
+
+    // ---- Sticker packs (dashboard) ----
+    const packOwnerPhone = () =>
+      config.OWNER_NUMBER?.replace(/\D/g, '') ||
+      botSocket?.user?.id?.split(':')[0]?.split('@')[0]?.replace(/\D/g, '') || undefined;
+    const packError = (res: express.Response, err: any) => {
+      const status = err instanceof PackApiError ? err.statusCode : 500;
+      if (status >= 500) logger.error({ err }, 'Dashboard pack API failed');
+      res.status(status).json({ success: false, error: err?.message || 'Pack request failed.' });
+    };
+
+    this.app.get('/api/packs', this.requireDashboardAuth.bind(this), (_req, res) => {
+      try { res.json({ success: true, packs: dashboardListPacks(packOwnerPhone()) }); }
+      catch (err) { packError(res, err); }
+    });
+
+    this.app.post('/api/packs', this.requireDashboardAuth.bind(this), (req, res) => {
+      try {
+        const pack = dashboardCreatePack(packOwnerPhone(), req.body || {});
+        res.status(201).json({ success: true, pack });
+      } catch (err) { packError(res, err); }
+    });
+
+    this.app.get('/api/packs/:id', this.requireDashboardAuth.bind(this), (req, res) => {
+      try {
+        const pack = dashboardGetPack(packOwnerPhone(), String(req.params.id), req.query.thumbs === '1');
+        res.json({ success: true, pack });
+      } catch (err) { packError(res, err); }
+    });
+
+    this.app.delete('/api/packs/:id', this.requireDashboardAuth.bind(this), (req, res) => {
+      try { res.json({ success: true, ...dashboardDeletePack(packOwnerPhone(), String(req.params.id)) }); }
+      catch (err) { packError(res, err); }
+    });
+
+    this.app.post('/api/packs/:id/stickers', this.requireDashboardAuth.bind(this), async (req, res) => {
+      try {
+        const raw = String(req.body?.imageBase64 || req.body?.fileBase64 || '');
+        const encoded = raw.replace(/^data:[^;]+;base64,/, '');
+        if (!encoded) throw new PackApiError('imageBase64 is required.');
+        const buffer = Buffer.from(encoded, 'base64');
+        const tags = Array.isArray(req.body?.tags)
+          ? req.body.tags
+          : String(req.body?.tags || '').split(',').map((t: string) => t.trim()).filter(Boolean);
+        const result = await dashboardAddSticker(packOwnerPhone(), String(req.params.id), {
+          buffer, label: req.body?.label, tags,
+        });
+        res.status(201).json({ success: true, ...result });
+      } catch (err) { packError(res, err); }
+    });
+
+    this.app.delete('/api/packs/:id/stickers/:stickerId', this.requireDashboardAuth.bind(this), (req, res) => {
+      try {
+        res.json({ success: true, ...dashboardDeleteSticker(packOwnerPhone(), String(req.params.id), String(req.params.stickerId)) });
+      } catch (err) { packError(res, err); }
+    });
+
+    this.app.post('/api/packs/:id/sync', this.requireDashboardAuth.bind(this), async (req, res) => {
+      try { res.json({ success: true, ...(await dashboardSyncPack(packOwnerPhone(), String(req.params.id))) }); }
+      catch (err) { packError(res, err); }
+    });
+
+    const packFile = (kind: 'file' | 'audio') => (req: express.Request, res: express.Response) => {
+      try {
+        const { buffer, contentType } = dashboardReadStickerFile(
+          packOwnerPhone(), String(req.params.id), String(req.params.stickerId), kind);
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Content-Length', buffer.length);
+        res.setHeader('Cache-Control', 'private, max-age=300');
+        res.send(buffer);
+      } catch (err) { packError(res, err); }
+    };
+    this.app.get('/api/packs/:id/stickers/:stickerId/file', this.requireDashboardAuth.bind(this), packFile('file'));
+    this.app.get('/api/packs/:id/stickers/:stickerId/audio', this.requireDashboardAuth.bind(this), packFile('audio'));
 
     this.app.use(express.static(path.join(process.cwd(), 'public')));
   }
