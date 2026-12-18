@@ -49,6 +49,7 @@ type PackSticker = {
   isAnimated?: boolean;
   remoteSynced?: boolean;
   remoteFileUrl?: string;
+  remoteAudioUrl?: string;
   createdAt: string;
 };
 
@@ -362,7 +363,176 @@ async function sendPackSticker(ctx: BotContext, pack: StickerPack, sticker: Pack
   });
 }
 
-export const PackSystemCommand = command('pack', ['stickerpack', 'spack'], CommandCategory.PACK_SYSTEM, 'Manage saved sticker & sound sticker packs', 'pack <create|list|info|rename|delete|link|unlink|website|sync|export> ...', async (ctx) => {
+
+// ---- Pack import -----------------------------------------------------------
+// Sources: (1) a manifest JSON document replied to with `.pack import`
+// (the file `.pack export` produces; sticker files are fetched from each
+// sticker's remoteFileUrl / remoteAudioUrl), or (2) `.pack import
+// <website-pack-id-or-url>` fetching the public pack from the website API.
+const MAX_MANIFEST_BYTES = 1024 * 1024;
+const MAX_AUDIO_BYTES = 2 * 1024 * 1024;
+
+type ImportStickerSource = {
+  label?: string;
+  tags: string[];
+  isAnimated?: boolean;
+  audioSeconds?: number;
+  fileUrl?: string;
+  audioUrl?: string;
+};
+
+type ImportSource = { name: string; category?: string; stickers: ImportStickerSource[] };
+
+function isSafeFileName(value: unknown): boolean {
+  return typeof value === 'string' && value.length > 0 && value.length <= 128
+    && !value.includes('/') && !value.includes('\\') && !value.includes('..');
+}
+
+function websiteOrigin(): string {
+  const base = (config.WEBSITE_PACK_API_BASE_URL || '').trim();
+  try { return new URL(base).origin; } catch { return ''; }
+}
+
+function resolveMediaUrl(raw?: string): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  if (/^https?:\/\//i.test(raw)) return raw;
+  const origin = websiteOrigin();
+  return origin ? `${origin}${raw.startsWith('/') ? '' : '/'}${raw}` : undefined;
+}
+
+async function fetchBufferCapped(url: string, maxBytes: number): Promise<Buffer> {
+  const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const buffer = Buffer.from(await response.arrayBuffer());
+  if (buffer.byteLength > maxBytes) throw new Error('file too large');
+  return buffer;
+}
+
+function cleanImportSticker(raw: any): ImportStickerSource {
+  return {
+    label: typeof raw?.label === 'string' ? raw.label.slice(0, 48) : undefined,
+    tags: Array.isArray(raw?.tags)
+      ? raw.tags.map((t: unknown) => String(t).trim().toLowerCase()).filter(Boolean).slice(0, 12)
+      : [],
+    isAnimated: raw?.isAnimated ? true : undefined,
+    audioSeconds: Number(raw?.audioSeconds) > 0 ? Number(raw.audioSeconds) : undefined,
+    fileUrl: resolveMediaUrl(raw?.fileUrl || raw?.remoteFileUrl),
+    audioUrl: resolveMediaUrl(raw?.audioUrl || raw?.remoteAudioUrl),
+  };
+}
+
+async function importSourceFromWebsite(arg: string): Promise<ImportSource> {
+  const base = (config.WEBSITE_PACK_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (!base) throw new Error('WEBSITE_PACK_API_BASE_URL is not configured.');
+  const idMatch = arg.match(/(?:stickers|packs)\/([A-Za-z0-9_-]+)/) || arg.match(/^([A-Za-z0-9_-]+)$/);
+  const remoteId = idMatch?.[1];
+  if (!remoteId) throw new Error('Could not read a pack id from that link.');
+  const response = await fetch(`${base}/packs/${encodeURIComponent(remoteId)}`, {
+    headers: { accept: 'application/json' },
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!response.ok) throw new Error(`Website pack fetch failed (HTTP ${response.status}).`);
+  const detail: any = await response.json();
+  const pack = detail?.pack;
+  if (!pack || !Array.isArray(pack.stickers)) throw new Error('That website pack has no stickers to import.');
+  return {
+    name: String(pack.name || remoteId).slice(0, 64),
+    category: typeof pack.category === 'string' ? pack.category.slice(0, 40) : undefined,
+    stickers: pack.stickers.slice(0, MAX_STICKERS_PER_PACK).map(cleanImportSticker),
+  };
+}
+
+async function importSourceFromManifest(ctx: BotContext): Promise<ImportSource | null> {
+  const media = await downloadMediaFromContext(ctx, ['document'], MAX_MANIFEST_BYTES);
+  if (!media) return null;
+  let parsed: any;
+  try { parsed = JSON.parse(media.buffer.toString('utf8')); } catch { throw new Error('That document is not a valid pack manifest JSON.'); }
+  const pack = parsed?.pack;
+  if (!pack || typeof pack.name !== 'string' || !Array.isArray(pack.stickers)) {
+    throw new Error('Manifest must contain { pack: { name, stickers: [...] } } (the file .pack export produces).');
+  }
+  for (const sticker of pack.stickers) {
+    if (sticker?.fileName !== undefined && !isSafeFileName(sticker.fileName)) {
+      throw new Error('Manifest contains an unsafe sticker file name.');
+    }
+    if (sticker?.audioFileName !== undefined && !isSafeFileName(sticker.audioFileName)) {
+      throw new Error('Manifest contains an unsafe audio file name.');
+    }
+  }
+  return {
+    name: pack.name.slice(0, 64),
+    category: typeof pack.category === 'string' ? pack.category.slice(0, 40) : undefined,
+    stickers: pack.stickers.slice(0, MAX_STICKERS_PER_PACK).map(cleanImportSticker),
+  };
+}
+
+async function importPack(ctx: BotContext, me: PackUser, state: PackState, source: ImportSource): Promise<string> {
+  if (Object.keys(me.packs).length >= MAX_PACKS_PER_USER) {
+    return `Pack limit reached (${MAX_PACKS_PER_USER}). Delete a pack first.`;
+  }
+  const baseId = slug(source.name) || 'imported-pack';
+  let id = baseId;
+  for (let n = 2; me.packs[id]; n += 1) id = `${baseId}-${n}`.slice(0, 48);
+  const now = new Date().toISOString();
+  const pack: StickerPack = { id, name: source.name, category: source.category, createdAt: now, updatedAt: now, stickers: [] };
+  const dir = packDir(ctx, id);
+  fs.mkdirSync(dir, { recursive: true });
+  const skipped: string[] = [];
+  for (const [index, sticker] of source.stickers.entries()) {
+    const label = sticker.label || `#${index + 1}`;
+    if (!sticker.fileUrl) { skipped.push(`${label} (no downloadable file; sync the source pack first)`); continue; }
+    try {
+      const webp = await fetchBufferCapped(sticker.fileUrl, MAX_STICKER_BYTES);
+      if (webp.subarray(0, 4).toString() !== 'RIFF' || webp.subarray(8, 12).toString() !== 'WEBP') {
+        throw new Error('not a WebP sticker');
+      }
+      const baseName = `${Date.now()}-${randomUUID().slice(0, 8)}`;
+      const fileName = `${baseName}.webp`;
+      fs.writeFileSync(path.join(dir, fileName), webp);
+      let audioFileName: string | undefined;
+      let audioBytes: number | undefined;
+      if (sticker.audioUrl) {
+        try {
+          const audio = await fetchBufferCapped(sticker.audioUrl, MAX_AUDIO_BYTES);
+          if (audio.subarray(0, 4).toString() !== 'OggS') throw new Error('not Ogg audio');
+          audioFileName = `${baseName}.ogg`;
+          audioBytes = audio.byteLength;
+          fs.writeFileSync(path.join(dir, audioFileName), audio);
+        } catch (err) {
+          skipped.push(`${label} audio (${err instanceof Error ? err.message : 'fetch failed'})`);
+        }
+      }
+      pack.stickers.push({
+        id: randomUUID().slice(0, 8),
+        label: sticker.label,
+        tags: sticker.tags,
+        fileName,
+        bytes: webp.byteLength,
+        audioFileName,
+        audioBytes,
+        audioSeconds: sticker.audioSeconds,
+        isAnimated: sticker.isAnimated,
+        createdAt: now,
+      });
+    } catch (err) {
+      skipped.push(`${label} (${err instanceof Error ? err.message : 'fetch failed'})`);
+    }
+  }
+  if (!pack.stickers.length) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    return `Import failed: no stickers could be fetched.${skipped.length ? `\nSkipped: ${skipped.join(', ')}` : ''}`;
+  }
+  pack.updatedAt = new Date().toISOString();
+  me.packs[id] = pack;
+  saveState(state);
+  syncPackRowToDb(me, pack, userKey(ctx));
+  const soundCount = pack.stickers.filter((s) => s.audioFileName).length;
+  return `Imported pack: ${pack.name} (${id})\nStickers: ${pack.stickers.length} (Sound: ${soundCount})`
+    + (skipped.length ? `\nSkipped: ${skipped.join(', ')}` : '')
+    + `\nSend one with .packuse send ${id} <number>.`;
+}
+
+export const PackSystemCommand = command('pack', ['stickerpack', 'spack'], CommandCategory.PACK_SYSTEM, 'Manage saved sticker & sound sticker packs', 'pack <create|list|info|rename|delete|link|unlink|website|sync|export|import> ...', async (ctx) => {
   const action = ctx.args[0]?.toLowerCase() || 'list';
   const state = loadState();
   const me = user(state, ctx);
@@ -523,7 +693,27 @@ export const PackSystemCommand = command('pack', ['stickerpack', 'spack'], Comma
     return;
   }
 
-  await ctx.reply('Usage: .pack <create|list|info|rename|delete|link|unlink|website|sync|export> ...');
+  if (action === 'import') {
+    try {
+      const source = ctx.args[1]
+        ? await importSourceFromWebsite(ctx.args[1])
+        : await importSourceFromManifest(ctx);
+      if (!source) {
+        await ctx.reply('Usage: reply to a pack manifest JSON with .pack import, or .pack import <website-pack-id-or-url>.');
+        return;
+      }
+      await ctx.reply(await importPack(ctx, me, state, source));
+    } catch (err) {
+      if (err instanceof MediaSizeError) {
+        await ctx.reply('Manifest exceeds the 1 MB limit.');
+        return;
+      }
+      await ctx.reply(`Import failed: ${err instanceof Error ? err.message : 'unknown error'}`);
+    }
+    return;
+  }
+
+  await ctx.reply('Usage: .pack <create|list|info|rename|delete|link|unlink|website|sync|export|import> ...');
 });
 
 export const PackUsageCommand = command('packuse', ['usepack', 'pstick', 'packsticker'], CommandCategory.PACK_USAGE, 'Add, send, and search saved stickers and sound stickers', 'packuse <add|list|send|sendall|random|remove|search|categories|category> ...', async (ctx) => {
@@ -609,13 +799,14 @@ export const PackUsageCommand = command('packuse', ['usepack', 'pstick', 'packst
             target.lastSyncedAt = packSnapshot.lastSyncedAt;
           });
         }
-        const fileUrl = await pushWebsiteSticker(remoteId, itemSnapshot, prepared.webpBuffer);
+        const fileUrl = await pushWebsiteSticker(remoteId, itemSnapshot, prepared.webpBuffer, prepared.audioBuffer);
         updateStoredPackState(ownerKey, pack.id, (target) => {
           target.lastSyncedAt = new Date().toISOString();
           const targetItem = target.stickers.find((s) => s.id === itemSnapshot.id);
           if (targetItem) {
             targetItem.remoteSynced = true;
             if (fileUrl) targetItem.remoteFileUrl = fileUrl;
+            if (itemSnapshot.remoteAudioUrl) targetItem.remoteAudioUrl = itemSnapshot.remoteAudioUrl;
           }
         });
       })().catch((err) => {

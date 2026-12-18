@@ -22,6 +22,10 @@ export type SyncablePackSticker = {
   isAnimated?: boolean;
   remoteSynced?: boolean;
   remoteFileUrl?: string;
+  audioFileName?: string;
+  audioBytes?: number;
+  audioSeconds?: number;
+  remoteAudioUrl?: string;
 };
 
 export type SyncablePack = {
@@ -144,9 +148,10 @@ export async function pushWebsitePackMetadata(
 export async function pushWebsiteSticker(
   remotePackId: string,
   sticker: SyncablePackSticker,
-  webpBuffer: Buffer
+  webpBuffer: Buffer,
+  audioBuffer?: Buffer
 ): Promise<string | undefined> {
-  const response = await packApiRequest<{ sticker?: { fileUrl?: string } }>(
+  const response = await packApiRequest<{ sticker?: { fileUrl?: string; audioUrl?: string } }>(
     'POST',
     `/bot/packs/${encodeURIComponent(remotePackId)}/stickers`,
     {
@@ -158,12 +163,24 @@ export async function pushWebsiteSticker(
       fileBase64: webpBuffer.toString('base64'),
       bytes: webpBuffer.byteLength,
       isAnimated: Boolean(sticker.isAnimated),
+      ...(audioBuffer
+        ? {
+            audioBase64: audioBuffer.toString('base64'),
+            audioFileName: sticker.audioFileName || `${sticker.id}.ogg`,
+            audioMimeType: 'audio/ogg',
+            audioBytes: audioBuffer.byteLength,
+            audioSeconds: sticker.audioSeconds,
+          }
+        : {}),
     }
   );
 
   sticker.remoteSynced = true;
   if (response?.sticker?.fileUrl) {
     sticker.remoteFileUrl = response.sticker.fileUrl;
+  }
+  if (response?.sticker?.audioUrl) {
+    sticker.remoteAudioUrl = response.sticker.audioUrl;
   }
   return sticker.remoteFileUrl;
 }
@@ -208,14 +225,17 @@ export async function syncPackWithWebsite(
   const { remoteId, url } = await pushWebsitePackMetadata(owner, pack);
 
   let remoteStickerIds = new Set<string>();
+  const remoteAudioIds = new Set<string>();
   try {
-    const detail = await packApiRequest<{ pack?: { stickers?: Array<{ id?: string }> } }>(
-      'GET',
-      `/packs/${encodeURIComponent(remoteId)}`
-    );
-    remoteStickerIds = new Set(
-      (detail?.pack?.stickers || []).map((s) => String(s.id || '')).filter(Boolean)
-    );
+    const detail = await packApiRequest<{
+      pack?: { stickers?: Array<{ id?: string; audioUrl?: string; hasAudio?: boolean }> };
+    }>('GET', `/packs/${encodeURIComponent(remoteId)}`);
+    for (const remote of detail?.pack?.stickers || []) {
+      const remoteStickerId = String(remote.id || '');
+      if (!remoteStickerId) continue;
+      remoteStickerIds.add(remoteStickerId);
+      if (remote.audioUrl || remote.hasAudio) remoteAudioIds.add(remoteStickerId);
+    }
   } catch (err) {
     logger.debug({ err, remoteId }, 'Could not inspect existing remote stickers before upload');
   }
@@ -224,13 +244,16 @@ export async function syncPackWithWebsite(
   const localIds = new Set<string>();
   for (const sticker of pack.stickers) {
     localIds.add(sticker.id);
-    if (remoteStickerIds.has(sticker.id) && sticker.remoteSynced) {
+    const needsAudioUpload = Boolean(sticker.audioFileName) && !remoteAudioIds.has(sticker.id);
+    if (remoteStickerIds.has(sticker.id) && sticker.remoteSynced && !needsAudioUpload) {
       continue;
     }
     const filePath = path.join(packFolderPath, sticker.fileName);
     if (!fs.existsSync(filePath)) continue;
     const buffer = fs.readFileSync(filePath);
-    await pushWebsiteSticker(remoteId, sticker, buffer);
+    const audioPath = sticker.audioFileName ? path.join(packFolderPath, sticker.audioFileName) : null;
+    const audioBuffer = audioPath && fs.existsSync(audioPath) ? fs.readFileSync(audioPath) : undefined;
+    await pushWebsiteSticker(remoteId, sticker, buffer, audioBuffer);
     uploadedCount += 1;
   }
 
